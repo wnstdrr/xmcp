@@ -1,6 +1,8 @@
 mod events;
+mod memory;
 
 pub use events::{Agent, Event, EventKind};
+pub use memory::{ListFilter, Memory, MemorySummary, SearchHit, WriteMemory};
 
 use rusqlite::{Connection, TransactionBehavior};
 use std::path::{Path, PathBuf};
