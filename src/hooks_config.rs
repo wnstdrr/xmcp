@@ -49,13 +49,6 @@ fn is_xmcp_command(cmd: &str) -> bool {
     Path::new(&exe).file_name().is_some_and(|n| n == "xmcp")
 }
 
-fn is_xmcp_entry(entry: &Value) -> bool {
-    entry["hooks"].as_array().is_some_and(|hs| {
-        hs.iter()
-            .any(|h| h["command"].as_str().is_some_and(is_xmcp_command))
-    })
-}
-
 /// Add an xmcp entry under each event that lacks one, and point existing xmcp
 /// entries at `command`. Returns whether anything changed.
 pub fn install(settings: &mut Value, command: &str) -> anyhow::Result<bool> {
@@ -107,9 +100,14 @@ pub fn uninstall(settings: &mut Value) -> bool {
     let mut changed = false;
     for ev in EVENTS {
         if let Some(list) = hooks.get_mut(ev).and_then(Value::as_array_mut) {
+            // Remove only xmcp's hook objects; drop an entry only once it's empty.
+            for hs in list.iter_mut().filter_map(|e| e["hooks"].as_array_mut()) {
+                let before = hs.len();
+                hs.retain(|h| !h["command"].as_str().is_some_and(is_xmcp_command));
+                changed |= hs.len() != before;
+            }
             let before = list.len();
-            list.retain(|e| !is_xmcp_entry(e));
-            changed |= list.len() != before;
+            list.retain(|e| e["hooks"].as_array().is_none_or(|hs| !hs.is_empty()));
             if list.is_empty() && before > 0 {
                 hooks.remove(ev);
             }
@@ -209,6 +207,25 @@ mod tests {
         assert!(uninstall(&mut s));
         assert_eq!(s, existing());
         assert!(!uninstall(&mut s));
+    }
+
+    #[test]
+    fn uninstall_keeps_other_hooks_sharing_an_entry() {
+        let mut s = json!({"hooks": {"Stop": [{"hooks": [
+            {"type": "command", "command": "my-notify"},
+            {"type": "command", "command": CMD}
+        ]}]}});
+        assert!(uninstall(&mut s));
+        assert_eq!(commands(&s, "Stop"), vec!["my-notify"]);
+    }
+
+    #[test]
+    fn lookalike_commands_are_not_xmcp() {
+        let mut s = json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "~/xmcp-tools/notify hook"}]}]}});
+        install(&mut s, CMD).unwrap();
+        assert_eq!(commands(&s, "Stop"), vec!["~/xmcp-tools/notify hook", CMD]);
+        uninstall(&mut s);
+        assert_eq!(commands(&s, "Stop"), vec!["~/xmcp-tools/notify hook"]);
     }
 
     #[test]
