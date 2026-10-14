@@ -104,6 +104,31 @@ around one shared nucleus, labelled `<project-dir>/<client>`, e.g.
 - Clients on the 2026-07-28 protocol (Claude Code) skip the MCP handshake, so an
   agent appears on its first tool call, not when the session starts.
 
+### Graphical view: `xmcp-view`
+
+A Bevy window showing every Claude Code session on this machine as a colored
+ring node on the Game-of-Life field. Each node is labelled `<project>/claude`
+and has a thought card with the session's **task** (latest prompt) and its
+**current action** (latest tool call, e.g. `Edit src/mcp.rs`, `Bash cargo test`),
+or `waiting for you` when Claude has finished its turn.
+
+```sh
+xmcp hooks install          # once: adds `xmcp hook` to ~/.claude/settings.json (backup: settings.json.bak)
+cargo install --path view   # once: builds the viewer (Bevy; takes a few minutes)
+xmcp-view                   # every session, every project
+xmcp-view --project ~/code/myapp   # only sessions working under that directory
+```
+
+- Sessions appear when they start (or on their next prompt/tool call if they
+  started before the hooks were installed). Activity reseeds a session's
+  colony; idle colonies decay. Ended sessions dim, then disappear after a minute.
+- xmcp memory writes/reads still fly as gliders to and from the center.
+- `xmcp hook` prints nothing and never fails a session. Prompts are stored in
+  plain text in `~/.xmcp/global.db`; set `XMCP_HOOK_PROMPTS=0` to store
+  `(prompt hidden)` instead.
+- `xmcp hooks uninstall` removes only xmcp's entries.
+- Keys: `space` pause, `+`/`-` speed, `q`/`Esc` quit.
+
 ### Keys
 
 | Key | Action |
