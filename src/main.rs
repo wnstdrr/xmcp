@@ -42,10 +42,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     match Cli::parse().cmd {
-        Cmd::Serve { project } => {
-            let root = project_root(project)?;
-            anyhow::bail!("serve not implemented yet ({})", root.display())
-        }
+        Cmd::Serve { project } => xmcp::mcp::serve(&project_root(project)?).await,
         Cmd::Tui { project } => {
             let root = project_root(project)?;
             anyhow::bail!("tui not implemented yet ({})", root.display())
