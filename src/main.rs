@@ -42,7 +42,15 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     match Cli::parse().cmd {
-        Cmd::Serve { project } => xmcp::mcp::serve(&project_root(project)?).await,
+        Cmd::Serve { project } => {
+            let result = xmcp::mcp::serve(&project_root(project)?).await;
+            // Exit now: runtime shutdown would otherwise wait on the blocking
+            // stdin read until the client closes the pipe.
+            if let Err(e) = &result {
+                eprintln!("Error: {e:?}");
+            }
+            std::process::exit(i32::from(result.is_err()));
+        }
         Cmd::Tui { project } => xmcp::tui::run(&project_root(project)?),
     }
 }

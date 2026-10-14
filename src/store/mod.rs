@@ -6,7 +6,7 @@ pub use memory::{ListFilter, Memory, MemorySummary, SearchHit, WriteMemory};
 
 use rusqlite::{Connection, TransactionBehavior};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -27,6 +27,13 @@ pub(crate) const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 
 const MIGRATIONS: &[&str] = &[include_str!("v1.sql")];
 
+fn is_busy(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
 pub fn db_path(root: &Path) -> PathBuf {
     root.join(".xmcp").join("xmcp.db")
 }
@@ -43,7 +50,21 @@ impl Store {
         Self::open_path(&path)
     }
 
+    /// Opening a brand-new DB from several processes at once can fail with
+    /// SQLITE_BUSY before the busy timeout applies (WAL setup), so retry.
     pub fn open_path(path: &Path) -> Result<Self> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match Self::try_open(path) {
+                Err(StoreError::Sql(e)) if is_busy(&e) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                r => return r,
+            }
+        }
+    }
+
+    fn try_open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_millis(5000))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -100,6 +121,27 @@ pub(crate) mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v as usize, MIGRATIONS.len());
+    }
+
+    #[test]
+    fn concurrent_first_open_never_fails() {
+        use std::sync::{Arc, Barrier};
+        for _ in 0..40 {
+            let dir = tempfile::tempdir().unwrap();
+            let start = Arc::new(Barrier::new(12));
+            let opens: Vec<_> = (0..12)
+                .map(|_| {
+                    let (root, start) = (dir.path().to_path_buf(), start.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        Store::open(&root).err().map(|e| e.to_string())
+                    })
+                })
+                .collect();
+            for o in opens {
+                assert_eq!(o.join().unwrap(), None);
+            }
+        }
     }
 
     #[test]

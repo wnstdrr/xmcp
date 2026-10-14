@@ -214,13 +214,41 @@ fn wait_for_disconnect(root: &Path) -> Vec<EventKind> {
     kinds(root)
 }
 
-#[test]
-fn sighup_records_disconnect() {
-    let dir = tempfile::tempdir().unwrap();
-    let (mut child, stdin) = raw_initialized(dir.path());
+fn hup_and_wait(child: &mut std::process::Child) {
     unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGHUP) };
-    child.wait().unwrap();
-    drop(stdin);
+    for _ in 0..100 {
+        if child.try_wait().unwrap().is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    child.kill().unwrap();
+    panic!("serve ignored SIGHUP");
+}
+
+#[test]
+fn sighup_after_handshake_records_disconnect() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut child, mut stdin) = raw_initialized(dir.path());
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    hup_and_wait(&mut child);
+    assert_eq!(
+        wait_for_disconnect(dir.path()),
+        vec![EventKind::Connect, EventKind::Disconnect]
+    );
+}
+
+#[test]
+fn sighup_during_handshake_records_disconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut child, _stdin) = raw_initialized(dir.path()); // never sends notifications/initialized
+    hup_and_wait(&mut child);
     assert_eq!(
         wait_for_disconnect(dir.path()),
         vec![EventKind::Connect, EventKind::Disconnect]
