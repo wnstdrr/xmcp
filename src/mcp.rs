@@ -182,17 +182,27 @@ impl ServerHandler for XmcpServer {
     }
 }
 
-/// Run the stdio server until the client hangs up or we get SIGINT/SIGTERM.
+/// Run the stdio server until the client hangs up or we get SIGINT/SIGTERM/SIGHUP.
+/// The agent's disconnect is recorded on every exit path.
 pub async fn serve(root: &Path) -> anyhow::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
     let server = XmcpServer::new(Store::open(root)?);
     let handle = server.clone();
-    let service = server.serve(rmcp::transport::stdio()).await?;
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        r = service.waiting() => { r?; }
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
+    let (mut term, mut hup) = (
+        signal(SignalKind::terminate())?,
+        signal(SignalKind::hangup())?,
+    );
+    let result = async {
+        let service = server.serve(rmcp::transport::stdio()).await?;
+        tokio::select! {
+            r = service.waiting() => { r?; }
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+            _ = hup.recv() => {}
+        }
+        anyhow::Ok(())
     }
+    .await;
     handle.finish();
-    Ok(())
+    result
 }

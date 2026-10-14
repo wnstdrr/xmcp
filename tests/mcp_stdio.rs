@@ -178,3 +178,63 @@ async fn two_agents_share_memory() {
     a.cancel().await.unwrap();
     b.cancel().await.unwrap();
 }
+
+/// Spawn `xmcp serve` with raw pipes and complete the `initialize` request.
+fn raw_initialized(root: &Path) -> (std::process::Child, std::process::ChildStdin) {
+    use std::io::{BufRead, BufReader, Write};
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_xmcp"))
+        .arg("serve")
+        .arg("--project")
+        .arg(root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18","capabilities":{{}},"clientInfo":{{"name":"raw","version":"0"}}}}}}"#
+    )
+    .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.contains("\"result\""), "{line}");
+    (child, stdin)
+}
+
+fn wait_for_disconnect(root: &Path) -> Vec<EventKind> {
+    for _ in 0..50 {
+        if kinds(root).last() == Some(&EventKind::Disconnect) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    kinds(root)
+}
+
+#[test]
+fn sighup_records_disconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut child, stdin) = raw_initialized(dir.path());
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGHUP) };
+    child.wait().unwrap();
+    drop(stdin);
+    assert_eq!(
+        wait_for_disconnect(dir.path()),
+        vec![EventKind::Connect, EventKind::Disconnect]
+    );
+}
+
+#[test]
+fn eof_during_handshake_records_disconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut child, stdin) = raw_initialized(dir.path());
+    drop(stdin); // never send notifications/initialized
+    child.wait().unwrap();
+    assert_eq!(
+        wait_for_disconnect(dir.path()),
+        vec![EventKind::Connect, EventKind::Disconnect]
+    );
+}
