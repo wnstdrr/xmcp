@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use xmcp::store::{SessionKind, Store};
+use xmcp::store::{SessionKind, SessionState, Store};
 
 fn fixture(name: &str) -> String {
     std::fs::read_to_string(format!(
@@ -54,7 +54,7 @@ fn hook_records_a_session_silently() {
     }
     let s = Store::open_path(&g).unwrap();
     let sess = s.session("s-1").unwrap().unwrap();
-    assert_eq!(sess.state, "idle");
+    assert_eq!(sess.state, SessionState::Idle);
     assert_eq!(sess.action.as_deref(), Some("xmcp memory_list"));
     assert!(
         sess.task

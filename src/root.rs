@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 pub const ENV_VAR: &str = "XMCP_PROJECT";
-/// Set to `0` to turn off the global activity mirror.
+/// Set to `0` to turn off global activity (hook recording and the viewer).
 pub const GLOBAL_ENV: &str = "XMCP_GLOBAL";
 /// Overrides the global activity DB path.
 pub const GLOBAL_DB_ENV: &str = "XMCP_GLOBAL_DB";

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Shared project memory MCP server + Game-of-Life activity TUI"
+    about = "Shared project memory MCP server + Claude Code session hooks"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -28,20 +28,11 @@ enum Cmd {
     },
     /// How to get the graphical viewer (xmcp-view)
     View,
-    /// Watch agent activity as a Game of Life
-    Tui {
-        /// Project root (same resolution as `serve`)
-        #[arg(long, conflicts_with = "global")]
-        project: Option<PathBuf>,
-        /// Watch every project's agents (~/.xmcp/global.db, or $XMCP_GLOBAL_DB)
-        #[arg(long)]
-        global: bool,
-    },
 }
 
 #[derive(Subcommand)]
 enum HooksAction {
-    /// Register `xmcp hook` for SessionStart, UserPromptSubmit, PreToolUse, Notification, Stop, SessionEnd
+    /// Register `xmcp hook` for every session event xmcp tracks
     Install,
     /// Remove xmcp's hook entries, leaving all others
     Uninstall,
@@ -105,15 +96,6 @@ async fn main() -> anyhow::Result<()> {
             println!("  cargo install --path view   # from the xmcp repo");
             println!("  xmcp-view [--project DIR]");
             Ok(())
-        }
-        Cmd::Tui { global: true, .. } => {
-            let Some(db) = xmcp::root::global_db_from_env() else {
-                anyhow::bail!("global view is off (XMCP_GLOBAL=0 or no HOME)");
-            };
-            xmcp::tui::run(xmcp::tui::Source::Global(db))
-        }
-        Cmd::Tui { project, .. } => {
-            xmcp::tui::run(xmcp::tui::Source::Project(project_root(project)?))
         }
     }
 }

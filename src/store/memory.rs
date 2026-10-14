@@ -1,25 +1,53 @@
-use super::events::{EventKind, log_event};
+use super::events::{EventDetail, EventKind, log_event};
 use super::{NOW, Result, Store, StoreError};
-use rusqlite::{OptionalExtension, Row, params};
-use serde::Serialize;
-use serde_json::json;
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef};
+use rusqlite::{OptionalExtension, Row, ToSql, params};
+use serde::{Deserialize, Serialize};
 
-pub const KINDS: &[&str] = &["decision", "spec", "note"];
+str_enum! {
+    #[derive(Default, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    #[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
+    pub enum MemoryKind {
+        Decision = "decision",
+        Spec = "spec",
+        #[default]
+        Note = "note",
+    }
+}
 
-#[derive(Debug, Clone, Default)]
+impl ToSql for MemoryKind {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(self.as_str().into())
+    }
+}
+
+/// The schema's CHECK constraint keeps other strings out; one would read as an error.
+impl FromSql for MemoryKind {
+    fn column_result(v: ValueRef<'_>) -> FromSqlResult<Self> {
+        let s = v.as_str()?;
+        MemoryKind::parse(s)
+            .ok_or_else(|| FromSqlError::Other(format!("unknown kind {s:?}").into()))
+    }
+}
+
+/// `memory_write` arguments: create a memory, or update one by id.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
 pub struct WriteMemory {
-    /// `Some` updates that entry; `None` creates a new one.
-    pub id: Option<i64>,
-    pub kind: String,
+    pub kind: MemoryKind,
     pub title: String,
     pub body: String,
+    #[serde(default)]
     pub tags: Vec<String>,
+    /// Existing memory id to update; omit to create a new entry
+    pub id: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Memory {
     pub id: i64,
-    pub kind: String,
+    pub kind: MemoryKind,
     pub title: String,
     pub body: String,
     pub tags: Vec<String>,
@@ -31,7 +59,7 @@ pub struct Memory {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MemorySummary {
     pub id: i64,
-    pub kind: String,
+    pub kind: MemoryKind,
     pub title: String,
     pub tags: Vec<String>,
     pub agent_id: Option<i64>,
@@ -41,32 +69,26 @@ pub struct MemorySummary {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SearchHit {
     pub id: i64,
-    pub kind: String,
+    pub kind: MemoryKind,
     pub title: String,
     pub tags: Vec<String>,
     pub snippet: String,
 }
 
-#[derive(Debug, Clone, Default)]
+/// `memory_list` arguments.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
 pub struct ListFilter {
-    pub kind: Option<String>,
+    /// Filter by kind
+    pub kind: Option<MemoryKind>,
+    /// Only entries carrying this exact tag
     pub tag: Option<String>,
+    /// Max entries (default 20, max 200)
     pub limit: Option<u32>,
 }
 
 fn clamp_limit(limit: Option<u32>, default: u32, max: u32) -> u32 {
     limit.unwrap_or(default).clamp(1, max)
-}
-
-fn check_kind(kind: &str) -> Result<()> {
-    if KINDS.contains(&kind) {
-        Ok(())
-    } else {
-        Err(StoreError::Invalid(format!(
-            "unknown kind {kind:?}; expected one of {}",
-            KINDS.join(", ")
-        )))
-    }
 }
 
 fn parse_tags(raw: String) -> Vec<String> {
@@ -98,9 +120,8 @@ fn memory_from_row(r: &Row) -> rusqlite::Result<Memory> {
 }
 
 impl Store {
-    /// Create or update a memory and log a `write` event (detail `{"created": bool}`).
+    /// Create or update a memory and log a `write` event.
     pub fn memory_write(&mut self, agent: Option<i64>, w: &WriteMemory) -> Result<i64> {
-        check_kind(&w.kind)?;
         if w.title.trim().is_empty() {
             return Err(StoreError::Invalid("title must not be empty".into()));
         }
@@ -136,7 +157,7 @@ impl Store {
             agent,
             EventKind::Write,
             Some(id),
-            Some(json!({ "created": created })),
+            Some(EventDetail::Write { created }),
         )?;
         tx.commit()?;
         Ok(id)
@@ -164,9 +185,6 @@ impl Store {
         agent: Option<i64>,
         f: &ListFilter,
     ) -> Result<Vec<MemorySummary>> {
-        if let Some(k) = &f.kind {
-            check_kind(k)?;
-        }
         let limit = clamp_limit(f.limit, 20, 200);
         let tx = self.write_tx()?;
         let out = {
@@ -193,7 +211,7 @@ impl Store {
             agent,
             EventKind::List,
             None,
-            Some(json!({ "count": out.len() })),
+            Some(EventDetail::List { count: out.len() }),
         )?;
         tx.commit()?;
         Ok(out)
@@ -233,7 +251,10 @@ impl Store {
             agent,
             EventKind::Search,
             None,
-            Some(json!({ "query": query, "count": out.len() })),
+            Some(EventDetail::Search {
+                query: query.to_string(),
+                count: out.len(),
+            }),
         )?;
         tx.commit()?;
         Ok(out)
@@ -254,7 +275,7 @@ mod tests {
     fn note(title: &str, body: &str, tags: &[&str]) -> WriteMemory {
         WriteMemory {
             id: None,
-            kind: "note".into(),
+            kind: MemoryKind::Note,
             title: title.into(),
             body: body.into(),
             tags: tags.iter().map(|t| t.to_string()).collect(),
@@ -270,8 +291,8 @@ mod tests {
             .unwrap();
         let m = s.memory_get(Some(a), id).unwrap();
         assert_eq!(
-            (m.kind.as_str(), m.title.as_str(), m.body.as_str()),
-            ("note", "t", "b")
+            (m.kind, m.title.as_str(), m.body.as_str()),
+            (MemoryKind::Note, "t", "b")
         );
         assert_eq!(m.tags, vec!["x", "y"]);
         assert_eq!(m.agent_id, Some(a));
@@ -286,16 +307,12 @@ mod tests {
         let before = s.memory_get(None, id).unwrap();
         let mut w = note("t2", "v2", &[]);
         w.id = Some(id);
-        w.kind = "decision".into();
+        w.kind = MemoryKind::Decision;
         assert_eq!(s.memory_write(Some(b), &w).unwrap(), id);
         let after = s.memory_get(None, id).unwrap();
         assert_eq!(
-            (
-                after.kind.as_str(),
-                after.title.as_str(),
-                after.body.as_str()
-            ),
-            ("decision", "t2", "v2")
+            (after.kind, after.title.as_str(), after.body.as_str()),
+            (MemoryKind::Decision, "t2", "v2")
         );
         assert_eq!(after.agent_id, Some(a));
         assert_eq!(after.created_at, before.created_at);
@@ -310,11 +327,14 @@ mod tests {
         w.id = Some(id);
         s.memory_write(None, &w).unwrap();
         let evs = s.events_since(0, 10).unwrap();
-        let flags: Vec<_> = evs
-            .iter()
-            .map(|e| e.detail.as_ref().unwrap()["created"].as_bool())
-            .collect();
-        assert_eq!(flags, vec![Some(true), Some(false)]);
+        let flags: Vec<_> = evs.iter().map(|e| e.detail.clone()).collect();
+        assert_eq!(
+            flags,
+            vec![
+                Some(EventDetail::Write { created: true }),
+                Some(EventDetail::Write { created: false })
+            ]
+        );
         assert!(
             evs.iter()
                 .all(|e| e.kind == Some(EventKind::Write) && e.memory_id == Some(id))
@@ -334,14 +354,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_bad_kind_and_empty_title() {
+    fn rejects_empty_title() {
         let (_d, mut s) = temp_store();
-        let mut w = note("t", "b", &[]);
-        w.kind = "todo".into();
-        assert!(matches!(
-            s.memory_write(None, &w),
-            Err(StoreError::Invalid(_))
-        ));
         assert!(matches!(
             s.memory_write(None, &note("  ", "b", &[])),
             Err(StoreError::Invalid(_))
@@ -362,7 +376,7 @@ mod tests {
         let (_d, mut s) = temp_store();
         s.memory_write(None, &note("n1", "", &["db"])).unwrap();
         let mut d = note("d1", "", &["db", "auth"]);
-        d.kind = "decision".into();
+        d.kind = MemoryKind::Decision;
         s.memory_write(None, &d).unwrap();
         s.memory_write(None, &note("n2", "", &["auth"])).unwrap();
 
@@ -372,7 +386,7 @@ mod tests {
             vec!["n2", "d1", "n1"]
         );
         let f = ListFilter {
-            kind: Some("note".into()),
+            kind: Some(MemoryKind::Note),
             ..Default::default()
         };
         assert_eq!(titles(s.memory_list(None, &f).unwrap()), vec!["n2", "n1"]);
@@ -389,16 +403,13 @@ mod tests {
     }
 
     #[test]
-    fn list_rejects_bad_kind() {
-        let (_d, mut s) = temp_store();
-        let f = ListFilter {
-            kind: Some("todo".into()),
-            ..Default::default()
-        };
-        assert!(matches!(
-            s.memory_list(None, &f),
-            Err(StoreError::Invalid(_))
-        ));
+    fn kinds_round_trip_as_lowercase_strings() {
+        for k in [MemoryKind::Decision, MemoryKind::Spec, MemoryKind::Note] {
+            let json = serde_json::to_string(&k).unwrap();
+            assert_eq!(json, format!("\"{}\"", k.as_str()));
+            assert_eq!(serde_json::from_str::<MemoryKind>(&json).unwrap(), k);
+        }
+        assert!(serde_json::from_str::<MemoryKind>("\"todo\"").is_err());
     }
 
     #[test]

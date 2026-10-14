@@ -1,18 +1,11 @@
 //! `xmcp hooks install|uninstall`: merge xmcp's hook entries into Claude Code's
 //! settings.json without disturbing anything else.
 
+use crate::hook::EVENTS;
 use anyhow::{Context, bail};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-pub const EVENTS: [&str; 6] = [
-    "SessionStart",
-    "UserPromptSubmit",
-    "PreToolUse",
-    "Notification",
-    "Stop",
-    "SessionEnd",
-];
 /// Overrides the settings file path (tests use it).
 pub const SETTINGS_ENV: &str = "CLAUDE_SETTINGS";
 
@@ -62,9 +55,9 @@ pub fn install(settings: &mut Value, command: &str) -> anyhow::Result<bool> {
     };
     let mut changed = false;
     for ev in EVENTS {
-        let list = hooks.entry(ev).or_insert_with(|| json!([]));
+        let list = hooks.entry(ev.name).or_insert_with(|| json!([]));
         let Some(list) = list.as_array_mut() else {
-            bail!("hooks.{ev} is not an array")
+            bail!("hooks.{} is not an array", ev.name)
         };
         let mut found = false;
         for h in list
@@ -84,8 +77,8 @@ pub fn install(settings: &mut Value, command: &str) -> anyhow::Result<bool> {
             continue;
         }
         let mut entry = json!({ "hooks": [{ "type": "command", "command": command }] });
-        if ev == "PreToolUse" {
-            entry["matcher"] = json!("*");
+        if let Some(m) = ev.matcher {
+            entry["matcher"] = json!(m);
         }
         list.push(entry);
         changed = true;
@@ -100,7 +93,7 @@ pub fn uninstall(settings: &mut Value) -> bool {
     };
     let mut changed = false;
     for ev in EVENTS {
-        if let Some(list) = hooks.get_mut(ev).and_then(Value::as_array_mut) {
+        if let Some(list) = hooks.get_mut(ev.name).and_then(Value::as_array_mut) {
             // Remove only xmcp's hook objects; drop an entry only once it's empty.
             for hs in list.iter_mut().filter_map(|e| e["hooks"].as_array_mut()) {
                 let before = hs.len();
@@ -110,7 +103,7 @@ pub fn uninstall(settings: &mut Value) -> bool {
             let before = list.len();
             list.retain(|e| e["hooks"].as_array().is_none_or(|hs| !hs.is_empty()));
             if list.is_empty() && before > 0 {
-                hooks.remove(ev);
+                hooks.remove(ev.name);
             }
         }
     }
@@ -271,12 +264,13 @@ mod tests {
         assert!(install(&mut s, CMD).unwrap());
         for ev in EVENTS {
             assert_eq!(
-                commands(&s, ev)
+                commands(&s, ev.name)
                     .iter()
                     .filter(|c| c.contains("xmcp"))
                     .collect::<Vec<_>>(),
                 vec![CMD],
-                "{ev}"
+                "{}",
+                ev.name
             );
         }
     }

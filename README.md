@@ -1,19 +1,20 @@
 # xmcp
 
-Shared project memory for coding agents, served over MCP, plus a terminal view
-that shows agents working as a Conway's Game of Life.
+Shared project memory for coding agents, served over MCP, plus a graphical view
+(`xmcp-view`) that shows Claude Code sessions working as a Conway's Game of Life.
 
 Every agent session launches its own `xmcp serve` over stdio. All sessions in the
 same project share one SQLite file (`<project>/.xmcp/xmcp.db`), so a decision
-one agent records is searchable by the others. `xmcp tui` watches that file and
-animates the activity.
+one agent records is searchable by the others. Claude Code hooks (`xmcp hook`)
+report what each session is doing to `~/.xmcp/global.db`, which `xmcp-view`
+animates.
 
 ## Quick start: watch every Claude session
 
 ```sh
 # 1. Install both binaries (once). The viewer's first build takes a few minutes.
 cd /path/to/xmcp
-cargo install --path .        # xmcp: MCP server, hooks, TUI
+cargo install --path .        # xmcp: MCP server, hooks
 cargo install --path view     # xmcp-view: graphical (Bevy) viewer
 
 # 2. Put ~/.cargo/bin on your PATH (Homebrew's Rust doesn't).
@@ -61,8 +62,7 @@ claude mcp add --scope user xmcp -- ~/.cargo/bin/xmcp serve
 ```
 
 Every Claude Code session on this machine then gets xmcp. Memory still goes to
-the session's own project (see root resolution below), and activity is also
-mirrored to the global view.
+the session's own project (see root resolution below).
 
 ### Claude Code (project scope)
 
@@ -81,7 +81,7 @@ or run `claude mcp add --scope project xmcp -- xmcp serve`.
 ### Claude Code (user scope, pinned project)
 
 Don't register both a user-scope and a project-scope `xmcp`: every session
-would start two servers and show up as two agents.
+would start two servers.
 
 ```sh
 claude mcp add xmcp -- xmcp serve --project /abs/path/to/repo
@@ -107,38 +107,7 @@ args = ["serve", "--project", "/abs/path/to/repo"]
 
 Command: absolute path to `xmcp`. Args: `["serve", "--project", "/abs/path/to/repo"]`.
 
-## Run
-
-```sh
-# panes 1..n: agents
-cd ~/code/myapp && claude
-
-# another pane: watch
-cd ~/code/myapp && xmcp tui
-```
-
-The TUI shows "waiting for agents…" until the first agent creates the DB. It is
-live-only: it animates what happens after it starts.
-
-### Global view: every project at once
-
-```sh
-xmcp tui --global
-```
-
-Every `xmcp serve` also copies its agents and events (not memory contents) into
-`~/.xmcp/global.db`. The global view shows every active agent from every project
-around one shared nucleus, labelled `<project-dir>/<client>`, e.g.
-`xmcp/claude-code`. The nucleus counts memories created anywhere.
-
-- `XMCP_GLOBAL_DB=/path/global.db` uses a different global file.
-- `XMCP_GLOBAL=0` turns the mirror off for that server.
-- Mirroring is best-effort: if the global DB can't be written, tools keep
-  working and a warning goes to stderr.
-- Clients on the 2026-07-28 protocol (Claude Code) skip the MCP handshake, so an
-  agent appears on its first tool call, not when the session starts.
-
-### Graphical view: `xmcp-view`
+## Graphical view: `xmcp-view`
 
 A Bevy window showing every Claude Code session on this machine as a colored
 ring node on the Game-of-Life field. Each node is labelled `<project>/claude`
@@ -168,7 +137,8 @@ moved. Run it again after moving or reinstalling `xmcp` somewhere else.
   plain text in `~/.xmcp/global.db`; set `XMCP_HOOK_PROMPTS=0` to store
   `(prompt hidden)` instead.
 - `xmcp hooks uninstall` removes only xmcp's entries.
-- Keys: `space` pause, `+`/`-` speed, `q`/`Esc` quit.
+- `XMCP_GLOBAL_DB=/path/global.db` uses a different file (hooks and viewer).
+- `XMCP_GLOBAL=0` turns hook recording off and stops the viewer.
 
 ### Keys
 
@@ -180,15 +150,15 @@ moved. Run it again after moving or reinstalling `xmcp` somewhere else.
 
 ### Legend
 
-- **Colony**: each agent's colored cells, on a diagonal around the center. Every action adds a puff of new cells.
-- **Nucleus**: the white square in the center. It holds one 2×2 block per memory entry.
+- **Colony**: each session's colored cells, on a diagonal around the center. Activity reseeds it.
+- **Nucleus**: the white square in the center. It holds one 2×2 block per memory created while hooks were recording.
 - **Glider (agent color)**: a `memory_write` travelling to the nucleus.
-- **Glider (white)**: a read (`memory_get`, `memory_list`, `memory_search`) travelling back to the agent.
-- **Decay**: an idle agent's colony is never reseeded, so it dies out. Dimmed names have disconnected or exited.
+- **Glider (white)**: a read (`memory_get`, `memory_list`, `memory_search`) travelling back to the session.
+- **Decay**: an idle session's colony is never reseeded, so it dies out. Ended sessions dim, then disappear.
 
 ## Project root resolution
 
-`serve` and `tui` pick the project root the same way. The first match wins:
+`serve` picks the project root as follows. The first match wins:
 
 1. `--project DIR`
 2. the `XMCP_PROJECT` env var

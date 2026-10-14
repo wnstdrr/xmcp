@@ -1,10 +1,41 @@
+/// A fieldless enum stored as a fixed string: generates `as_str` and `parse`.
+macro_rules! str_enum {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident {
+            $( $(#[$vmeta:meta])* $variant:ident = $s:literal ),+ $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        $vis enum $name {
+            $( $(#[$vmeta])* $variant ),+
+        }
+
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $( $name::$variant => $s ),+
+                }
+            }
+
+            pub fn parse(s: &str) -> Option<Self> {
+                match s {
+                    $( $s => Some($name::$variant), )+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
 mod events;
 mod memory;
 mod sessions;
 
-pub use events::{Agent, Event, EventKind};
-pub use memory::{ListFilter, Memory, MemorySummary, SearchHit, WriteMemory};
-pub use sessions::{Session, SessionEvent, SessionKind, SessionUpdate};
+pub use events::{Agent, Event, EventDetail, EventKind};
+pub use memory::{ListFilter, Memory, MemoryKind, MemorySummary, SearchHit, WriteMemory};
+pub use sessions::{Session, SessionEvent, SessionKind, SessionState, SessionUpdate};
 
 use rusqlite::{Connection, TransactionBehavior};
 use std::path::{Path, PathBuf};

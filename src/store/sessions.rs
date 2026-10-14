@@ -3,43 +3,42 @@
 use super::{NOW, Result, Store};
 use rusqlite::{OptionalExtension, Row, params};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionKind {
-    Start,
-    Prompt,
-    Tool,
-    Stop,
-    End,
-    /// xmcp memory_write seen in a tool call
-    Write,
-    /// xmcp memory_get/list/search seen in a tool call
-    Read,
+str_enum! {
+    pub enum SessionKind {
+        Start = "start",
+        Prompt = "prompt",
+        Tool = "tool",
+        Stop = "stop",
+        End = "end",
+        /// xmcp memory_write seen in a tool call
+        Write = "write",
+        /// xmcp memory_get/list/search seen in a tool call
+        Read = "read",
+    }
+}
+
+str_enum! {
+    /// Where a session is, as last reported by its hooks.
+    pub enum SessionState {
+        Working = "working",
+        /// Waiting for the user (Stop or Notification).
+        Idle = "idle",
+        Ended = "ended",
+    }
 }
 
 impl SessionKind {
-    pub fn as_str(self) -> &'static str {
+    /// The state a session is in after this observation.
+    pub fn state(self) -> SessionState {
         match self {
-            SessionKind::Start => "start",
-            SessionKind::Prompt => "prompt",
-            SessionKind::Tool => "tool",
-            SessionKind::Stop => "stop",
-            SessionKind::End => "end",
-            SessionKind::Write => "write",
-            SessionKind::Read => "read",
+            SessionKind::Stop => SessionState::Idle,
+            SessionKind::End => SessionState::Ended,
+            SessionKind::Start
+            | SessionKind::Prompt
+            | SessionKind::Tool
+            | SessionKind::Write
+            | SessionKind::Read => SessionState::Working,
         }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        Some(match s {
-            "start" => SessionKind::Start,
-            "prompt" => SessionKind::Prompt,
-            "tool" => SessionKind::Tool,
-            "stop" => SessionKind::Stop,
-            "end" => SessionKind::End,
-            "write" => SessionKind::Write,
-            "read" => SessionKind::Read,
-            _ => return None,
-        })
     }
 }
 
@@ -64,8 +63,7 @@ pub struct Session {
     pub last_seen: String,
     pub task: Option<String>,
     pub action: Option<String>,
-    /// `working`, `idle` or `ended`
-    pub state: String,
+    pub state: SessionState,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -88,7 +86,11 @@ fn session_from_row(r: &Row) -> rusqlite::Result<Session> {
         last_seen: r.get(3)?,
         task: r.get(4)?,
         action: r.get(5)?,
-        state: r.get(6)?,
+        state: {
+            let s: String = r.get(6)?;
+            // Unknown states (a newer build) read as working.
+            SessionState::parse(&s).unwrap_or(SessionState::Working)
+        },
     })
 }
 
@@ -111,22 +113,20 @@ impl Store {
         tx.execute(
             &format!(
                 "INSERT INTO sessions (id, project, started_at, last_seen, state)
-                 VALUES (?1, ?2, {NOW}, {NOW}, 'working')
+                 VALUES (?1, ?2, {NOW}, {NOW}, ?3)
                  ON CONFLICT(id) DO UPDATE SET last_seen = {NOW}"
             ),
-            params![u.session_id, u.project],
+            params![u.session_id, u.project, SessionState::Working.as_str()],
         )?;
-        let set = match u.kind {
-            SessionKind::Start | SessionKind::Write | SessionKind::Read => "state = 'working'",
-            SessionKind::Prompt => "state = 'working', task = ?2, action = NULL",
-            SessionKind::Tool => "state = 'working', action = ?2",
-            SessionKind::Stop => "state = 'idle'",
-            SessionKind::End => "state = 'ended'",
+        let text = match u.kind {
+            SessionKind::Prompt => ", task = ?2, action = NULL",
+            SessionKind::Tool => ", action = ?2",
+            _ => "",
         };
         // ?2 is bound for every kind; statements that don't use it ignore it.
         tx.execute(
-            &format!("UPDATE sessions SET {set} WHERE id = ?1 AND ?2 IS ?2"),
-            params![u.session_id, u.text],
+            &format!("UPDATE sessions SET state = ?3{text} WHERE id = ?1 AND ?2 IS ?2"),
+            params![u.session_id, u.text, u.kind.state().as_str()],
         )?;
         tx.execute(
             &format!(
@@ -153,10 +153,13 @@ impl Store {
     pub fn sessions_active(&self, max_idle_minutes: u32) -> Result<Vec<Session>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {SESSION_COLS} FROM sessions
-             WHERE state != 'ended' AND (julianday('now') - julianday(last_seen)) * 1440 < ?1
+             WHERE state != ?2 AND (julianday('now') - julianday(last_seen)) * 1440 < ?1
              ORDER BY started_at, id"
         ))?;
-        let rows = stmt.query_map([max_idle_minutes], session_from_row)?;
+        let rows = stmt.query_map(
+            params![max_idle_minutes, SessionState::Ended.as_str()],
+            session_from_row,
+        )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -180,8 +183,8 @@ impl Store {
     /// Memories created by hook-observed writes (the global nucleus size).
     pub fn created_session_writes(&self) -> Result<i64> {
         Ok(self.conn.query_row(
-            "SELECT COUNT(*) FROM session_events WHERE kind = 'write' AND created = 1",
-            [],
+            "SELECT COUNT(*) FROM session_events WHERE kind = ?1 AND created = 1",
+            [SessionKind::Write.as_str()],
             |r| r.get(0),
         )?)
     }
@@ -209,8 +212,8 @@ mod tests {
             .unwrap();
         let x = s.session("s-1").unwrap().unwrap();
         assert_eq!(
-            (x.project.as_str(), x.state.as_str()),
-            ("/r/proj", "working")
+            (x.project.as_str(), x.state),
+            ("/r/proj", SessionState::Working)
         );
         assert_eq!((x.task, x.action), (None, None));
     }
@@ -249,12 +252,12 @@ mod tests {
         let state = |s: &Store| s.session("s-1").unwrap().unwrap().state;
         s.record_session_event(&up(SessionKind::Stop, None))
             .unwrap();
-        assert_eq!(state(&s), "idle");
+        assert_eq!(state(&s), SessionState::Idle);
         s.record_session_event(&up(SessionKind::Prompt, Some("again")))
             .unwrap();
-        assert_eq!(state(&s), "working");
+        assert_eq!(state(&s), SessionState::Working);
         s.record_session_event(&up(SessionKind::End, None)).unwrap();
-        assert_eq!(state(&s), "ended");
+        assert_eq!(state(&s), SessionState::Ended);
     }
 
     #[test]

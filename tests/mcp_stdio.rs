@@ -15,10 +15,7 @@ type Client = RunningService<RoleClient, ClientConfig>;
 
 async fn connect(root: &Path, name: &str) -> Client {
     let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_xmcp")).configure(|c| {
-        c.arg("serve")
-            .arg("--project")
-            .arg(root)
-            .env("XMCP_GLOBAL", "0");
+        c.arg("serve").arg("--project").arg(root);
     });
     let transport = TokioChildProcess::new(cmd).unwrap();
     let info = ClientConfig::new(
@@ -123,7 +120,7 @@ async fn bad_input_is_tool_error_not_protocol_error() {
         (
             "memory_write",
             json!({"kind":"todo","title":"t","body":"b"}),
-            "unknown kind",
+            "unknown variant `todo`",
         ),
         (
             "memory_write",
@@ -132,12 +129,56 @@ async fn bad_input_is_tool_error_not_protocol_error() {
         ),
         ("memory_get", json!({"id": 42}), "not found"),
         ("memory_search", json!({"query":"  "}), "must not be empty"),
-        ("memory_list", json!({"kind":"todo"}), "unknown kind"),
+        (
+            "memory_list",
+            json!({"kind":"todo"}),
+            "unknown variant `todo`",
+        ),
+        (
+            "memory_write",
+            json!({"kind":"note"}),
+            "missing field `title`",
+        ),
+        ("memory_get", json!({}), "missing field `id`"),
     ];
     for (tool, args, needle) in cases {
         let r = call(&c, tool, args.clone()).await;
         assert_eq!(r.is_error, Some(true), "{tool} {args}");
         assert!(text(&r).contains(needle), "{tool}: {}", text(&r));
+    }
+    c.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn tool_schemas_describe_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = connect(dir.path(), "agent-s").await;
+    let tools = c.list_all_tools().await.unwrap();
+    let schema = |name: &str| {
+        let t = tools.iter().find(|t| t.name == name).unwrap();
+        Value::Object(t.input_schema.as_ref().clone())
+    };
+    let w = schema("memory_write");
+    assert_eq!(w["type"], "object");
+    let mut required: Vec<&str> = w["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    required.sort();
+    assert_eq!(required, ["body", "kind", "title"]);
+    let props = w["properties"].as_object().unwrap();
+    let mut names: Vec<&str> = props.keys().map(String::as_str).collect();
+    names.sort();
+    assert_eq!(names, ["body", "id", "kind", "tags", "title"]);
+    let all = w.to_string();
+    for needle in ["decision", "spec", "note", "Existing memory id to update"] {
+        assert!(all.contains(needle), "{needle} missing from {all}");
+    }
+    let l = schema("memory_list").to_string();
+    for needle in ["Only entries carrying this exact tag", "decision"] {
+        assert!(l.contains(needle), "{needle} missing from {l}");
     }
     c.cancel().await.unwrap();
 }
@@ -189,7 +230,6 @@ fn raw_initialized(root: &Path) -> (std::process::Child, std::process::ChildStdi
         .arg("serve")
         .arg("--project")
         .arg(root)
-        .env("XMCP_GLOBAL", "0")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -281,7 +321,6 @@ fn handshakeless_client_is_registered_from_request_meta() {
         .arg("serve")
         .arg("--project")
         .arg(dir.path())
-        .env("XMCP_GLOBAL", "0")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -322,119 +361,4 @@ fn handshakeless_client_is_registered_from_request_meta() {
     let agent = evs[0].agent_id.expect("connect has an agent");
     assert!(evs.iter().all(|e| e.agent_id == Some(agent)), "{evs:?}");
     assert_eq!(s.agent(agent).unwrap().unwrap().name, "claude-code");
-}
-
-/// Run `calls` (tool name, JSON args) against a fresh `xmcp serve` the way a
-/// 2026-07-28 client does (no handshake), then hang up. Returns each result line.
-fn run_handshakeless(root: &Path, global_db: &Path, calls: &[(&str, &str)]) -> Vec<String> {
-    use std::io::{BufRead, BufReader, Write};
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_xmcp"))
-        .arg("serve")
-        .arg("--project")
-        .arg(root)
-        .env("XMCP_GLOBAL_DB", global_db)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut out = BufReader::new(child.stdout.take().unwrap());
-    let meta = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"claude-code","version":"9"},"io.modelcontextprotocol/clientCapabilities":{}}"#;
-    let mut lines = Vec::new();
-    for (id, (name, args)) in calls.iter().enumerate() {
-        writeln!(
-            stdin,
-            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{args},{meta}}}}}"#
-        )
-        .unwrap();
-        let mut line = String::new();
-        out.read_line(&mut line).unwrap();
-        lines.push(line);
-    }
-    drop(stdin);
-    child.wait().unwrap();
-    lines
-}
-
-#[test]
-fn global_db_mirrors_activity_from_every_project() {
-    let (a, b, g) = (
-        tempfile::tempdir().unwrap(),
-        tempfile::tempdir().unwrap(),
-        tempfile::tempdir().unwrap(),
-    );
-    let global = g.path().join("global.db");
-    run_handshakeless(
-        a.path(),
-        &global,
-        &[(
-            "memory_write",
-            r#"{"kind":"note","title":"t","body":"shared"}"#,
-        )],
-    );
-    run_handshakeless(
-        b.path(),
-        &global,
-        &[("memory_search", r#"{"query":"shared"}"#)],
-    );
-
-    // memory stays per project
-    assert_eq!(Store::open(a.path()).unwrap().memory_count().unwrap(), 1);
-    assert_eq!(Store::open(b.path()).unwrap().memory_count().unwrap(), 0);
-
-    let gs = Store::open_path(&global).unwrap();
-    let evs = gs.events_since(0, 100).unwrap();
-    let per_project = |root: &Path| {
-        let root = std::fs::canonicalize(root)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        evs.iter()
-            .filter(|e| {
-                gs.agent(e.agent_id.unwrap())
-                    .unwrap()
-                    .unwrap()
-                    .project
-                    .as_deref()
-                    == Some(root.as_str())
-            })
-            .filter_map(|e| e.kind)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        per_project(a.path()),
-        vec![EventKind::Connect, EventKind::Write, EventKind::Disconnect]
-    );
-    assert_eq!(
-        per_project(b.path()),
-        vec![EventKind::Connect, EventKind::Search, EventKind::Disconnect]
-    );
-    assert_eq!(gs.created_writes().unwrap(), 1);
-}
-
-#[test]
-fn failed_tool_calls_are_not_mirrored() {
-    let (a, g) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let global = g.path().join("global.db");
-    run_handshakeless(a.path(), &global, &[("memory_get", r#"{"id":99}"#)]);
-    let kinds: Vec<_> = Store::open_path(&global)
-        .unwrap()
-        .events_since(0, 100)
-        .unwrap()
-        .into_iter()
-        .filter_map(|e| e.kind)
-        .collect();
-    assert_eq!(kinds, vec![EventKind::Connect, EventKind::Disconnect]);
-}
-
-#[test]
-fn unusable_global_db_does_not_break_tools() {
-    let a = tempfile::tempdir().unwrap();
-    let lines = run_handshakeless(
-        a.path(),
-        Path::new("/dev/null/nope/global.db"),
-        &[("memory_write", r#"{"kind":"note","title":"t","body":"b"}"#)],
-    );
-    assert!(lines[0].contains(r#""isError":false"#), "{}", lines[0]);
-    assert_eq!(Store::open(a.path()).unwrap().memory_count().unwrap(), 1);
 }

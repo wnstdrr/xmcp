@@ -2,6 +2,7 @@
 //! Never writes stdout (hook stdout can reach Claude's context) and never fails.
 
 use crate::store::{SessionKind, SessionUpdate, Store};
+use crate::text::truncate;
 use serde::Deserialize;
 use serde_json::Value;
 use std::io::Read;
@@ -14,6 +15,54 @@ const TASK_MAX: usize = 120;
 const ACTION_MAX: usize = 60;
 /// The whole hook gives up after this long.
 const BUDGET: Duration = Duration::from_secs(2);
+/// How Claude Code names xmcp's tools: `mcp__<server>__<tool>`, server `xmcp`.
+const XMCP_TOOL_PREFIX: &str = "mcp__xmcp__";
+
+/// A Claude Code hook event `xmcp hook` handles.
+#[derive(Debug, Clone, Copy)]
+pub struct HookEvent {
+    /// `hook_event_name` in the payload and the key in settings.json.
+    pub name: &'static str,
+    /// Settings `matcher`, for events that take one.
+    pub matcher: Option<&'static str>,
+    /// What the event records.
+    pub kind: SessionKind,
+}
+
+/// Every event `xmcp hooks install` registers and `parse` understands.
+pub const EVENTS: [HookEvent; 6] = [
+    HookEvent {
+        name: "SessionStart",
+        matcher: None,
+        kind: SessionKind::Start,
+    },
+    HookEvent {
+        name: "UserPromptSubmit",
+        matcher: None,
+        kind: SessionKind::Prompt,
+    },
+    HookEvent {
+        name: "PreToolUse",
+        matcher: Some("*"),
+        kind: SessionKind::Tool,
+    },
+    // Esc-interrupts and permission prompts: Claude is waiting for the user.
+    HookEvent {
+        name: "Notification",
+        matcher: None,
+        kind: SessionKind::Stop,
+    },
+    HookEvent {
+        name: "Stop",
+        matcher: None,
+        kind: SessionKind::Stop,
+    },
+    HookEvent {
+        name: "SessionEnd",
+        matcher: None,
+        kind: SessionKind::End,
+    },
+];
 
 #[derive(Debug, Default, Deserialize)]
 struct HookInput {
@@ -26,21 +75,6 @@ struct HookInput {
     prompt: Option<String>,
     tool_name: Option<String>,
     tool_input: Option<Value>,
-}
-
-/// One line, at most `max` chars, with `...` when cut (ASCII: the viewer font lacks `…`).
-pub fn truncate(s: &str, max: usize) -> String {
-    let line = s
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("");
-    if line.chars().count() <= max {
-        line.to_string()
-    } else {
-        let cut: String = line.chars().take(max.saturating_sub(3)).collect();
-        format!("{}...", cut.trim_end())
-    }
 }
 
 pub fn task_summary(prompt: &str, hide: bool) -> String {
@@ -97,19 +131,15 @@ pub fn parse(json: &str, hide_prompts: bool) -> Vec<SessionUpdate> {
         text,
         created,
     };
-    match h.hook_event_name.as_str() {
-        "SessionStart" => vec![up(SessionKind::Start, None, None)],
-        "UserPromptSubmit" => {
-            vec![up(
-                SessionKind::Prompt,
-                Some(task_summary(
-                    h.prompt.as_deref().unwrap_or(""),
-                    hide_prompts,
-                )),
-                None,
-            )]
+    let Some(ev) = EVENTS.iter().find(|e| e.name == h.hook_event_name) else {
+        return vec![];
+    };
+    match ev.kind {
+        SessionKind::Prompt => {
+            let task = task_summary(h.prompt.as_deref().unwrap_or(""), hide_prompts);
+            vec![up(SessionKind::Prompt, Some(task), None)]
         }
-        "PreToolUse" => {
+        SessionKind::Tool => {
             let Some(tool) = h.tool_name.as_deref() else {
                 return vec![];
             };
@@ -119,23 +149,20 @@ pub fn parse(json: &str, hide_prompts: bool) -> Vec<SessionUpdate> {
                 Some(action_summary(tool, &input, &h.cwd)),
                 None,
             )];
-            match tool {
-                "mcp__xmcp__memory_write" => out.push(up(
+            match tool.strip_prefix(XMCP_TOOL_PREFIX) {
+                Some("memory_write") => out.push(up(
                     SessionKind::Write,
                     None,
                     Some(input.get("id").is_none_or(Value::is_null)),
                 )),
-                "mcp__xmcp__memory_get" | "mcp__xmcp__memory_list" | "mcp__xmcp__memory_search" => {
+                Some("memory_get" | "memory_list" | "memory_search") => {
                     out.push(up(SessionKind::Read, None, None))
                 }
                 _ => {}
             }
             out
         }
-        // Notification covers Esc-interrupts and permission prompts: Claude is waiting.
-        "Stop" | "Notification" => vec![up(SessionKind::Stop, None, None)],
-        "SessionEnd" => vec![up(SessionKind::End, None, None)],
-        _ => vec![],
+        kind => vec![up(kind, None, None)],
     }
 }
 
@@ -305,6 +332,19 @@ mod tests {
         // Esc-interrupts and permission prompts fire Notification, not Stop.
         let j = r#"{"hook_event_name":"Notification","session_id":"s","cwd":"/r","message":"Claude needs your permission to use Bash"}"#;
         assert_eq!(kinds(&parse(j, false)), vec![SessionKind::Stop]);
+    }
+
+    #[test]
+    fn every_installed_event_is_parsed() {
+        for ev in EVENTS {
+            let j = json!({"hook_event_name": ev.name, "session_id": "s", "cwd": "/r", "tool_name": "Bash"});
+            assert_eq!(
+                kinds(&parse(&j.to_string(), false)),
+                vec![ev.kind],
+                "{}",
+                ev.name
+            );
+        }
     }
 
     #[test]
