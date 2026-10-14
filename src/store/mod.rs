@@ -25,7 +25,7 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 /// SQL expression producing an RFC 3339 UTC timestamp with milliseconds.
 pub(crate) const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 
-const MIGRATIONS: &[&str] = &[include_str!("v1.sql")];
+const MIGRATIONS: &[&str] = &[include_str!("v1.sql"), include_str!("v2.sql")];
 
 fn is_busy(e: &rusqlite::Error) -> bool {
     matches!(
@@ -45,14 +45,15 @@ pub struct Store {
 impl Store {
     /// Open (creating if needed) the DB for project `root` and migrate it.
     pub fn open(root: &Path) -> Result<Self> {
-        let path = db_path(root);
-        std::fs::create_dir_all(path.parent().expect("db path has parent"))?;
-        Self::open_path(&path)
+        Self::open_path(&db_path(root))
     }
 
     /// Opening a brand-new DB from several processes at once can fail with
     /// SQLITE_BUSY before the busy timeout applies (WAL setup), so retry.
     pub fn open_path(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match Self::try_open(path) {

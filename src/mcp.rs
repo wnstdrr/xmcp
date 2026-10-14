@@ -1,3 +1,4 @@
+use crate::mirror::Mirror;
 use crate::store::{ListFilter, Store, StoreError, WriteMemory};
 use rmcp::{
     ErrorData as McpError, Peer, RoleServer, ServerHandler, ServiceExt,
@@ -52,6 +53,7 @@ pub struct SearchArgs {
 #[derive(Clone)]
 pub struct XmcpServer {
     store: Arc<Mutex<Store>>,
+    mirror: Option<Arc<Mirror>>,
     agent: Arc<OnceLock<i64>>,
     tool_router: ToolRouter<Self>,
 }
@@ -76,9 +78,32 @@ impl XmcpServer {
     pub fn new(store: Store) -> Self {
         Self {
             store: Arc::new(Mutex::new(store)),
+            mirror: None,
             agent: Arc::new(OnceLock::new()),
             tool_router: Self::tool_router(),
         }
+    }
+
+    /// Also copy this session's activity into the global DB.
+    pub fn with_mirror(mut self, mirror: Option<Mirror>) -> Self {
+        self.mirror = mirror.map(Arc::new);
+        self
+    }
+
+    /// Run a store operation; on success copy the event it logged to the mirror.
+    fn run<T>(
+        &self,
+        op: impl FnOnce(&mut Store) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut store = self.store.lock().unwrap();
+        let r = op(&mut store);
+        if r.is_ok()
+            && let Some(m) = &self.mirror
+            && let Ok(Some(ev)) = store.last_event()
+        {
+            m.copy(&ev);
+        }
+        r
     }
 
     fn agent_id(&self) -> Option<i64> {
@@ -109,6 +134,9 @@ impl XmcpServer {
         match store.register_agent(name, std::process::id()) {
             Ok(id) => {
                 let _ = self.agent.set(id);
+                if let Some(m) = &self.mirror {
+                    m.register(name);
+                }
                 Some(id)
             }
             Err(e) => {
@@ -124,6 +152,9 @@ impl XmcpServer {
             && let Err(e) = self.store.lock().unwrap().disconnect_agent(id)
         {
             tracing::error!("recording disconnect: {e}");
+        }
+        if let Some(m) = &self.mirror {
+            m.disconnect();
         }
     }
 
@@ -144,7 +175,7 @@ impl XmcpServer {
             body: a.body,
             tags: a.tags,
         };
-        let r = self.store.lock().unwrap().memory_write(agent, &w);
+        let r = self.run(|s| s.memory_write(agent, &w));
         to_result(r.map(|id| serde_json::json!({ "id": id })))
     }
 
@@ -156,7 +187,7 @@ impl XmcpServer {
         Parameters(a): Parameters<GetArgs>,
     ) -> Result<CallToolResult, McpError> {
         let agent = self.agent_for(&meta, &peer);
-        to_result(self.store.lock().unwrap().memory_get(agent, a.id))
+        to_result(self.run(|s| s.memory_get(agent, a.id)))
     }
 
     #[tool(
@@ -174,7 +205,7 @@ impl XmcpServer {
             tag: a.tag,
             limit: a.limit,
         };
-        to_result(self.store.lock().unwrap().memory_list(agent, &f))
+        to_result(self.run(|s| s.memory_list(agent, &f)))
     }
 
     #[tool(
@@ -187,12 +218,7 @@ impl XmcpServer {
         Parameters(a): Parameters<SearchArgs>,
     ) -> Result<CallToolResult, McpError> {
         let agent = self.agent_for(&meta, &peer);
-        to_result(
-            self.store
-                .lock()
-                .unwrap()
-                .memory_search(agent, &a.query, a.limit),
-        )
+        to_result(self.run(|s| s.memory_search(agent, &a.query, a.limit)))
     }
 }
 
@@ -218,7 +244,9 @@ impl ServerHandler for XmcpServer {
 /// The agent's disconnect is recorded on every exit path.
 pub async fn serve(root: &Path) -> anyhow::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
-    let server = XmcpServer::new(Store::open(root)?);
+    let project = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mirror = crate::root::global_db_from_env().and_then(|p| Mirror::open(&p, &project));
+    let server = XmcpServer::new(Store::open(root)?).with_mirror(mirror);
     let handle = server.clone();
     let (mut term, mut hup) = (
         signal(SignalKind::terminate())?,

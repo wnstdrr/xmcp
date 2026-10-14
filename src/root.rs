@@ -1,6 +1,33 @@
 use std::path::{Path, PathBuf};
 
 pub const ENV_VAR: &str = "XMCP_PROJECT";
+/// Set to `0` to turn off the global activity mirror.
+pub const GLOBAL_ENV: &str = "XMCP_GLOBAL";
+/// Overrides the global activity DB path.
+pub const GLOBAL_DB_ENV: &str = "XMCP_GLOBAL_DB";
+
+/// Path of the cross-project activity DB: `$XMCP_GLOBAL_DB`, else
+/// `~/.xmcp/global.db`. `None` when disabled (`XMCP_GLOBAL=0`) or there's no home.
+pub fn global_db(
+    disable: Option<&str>,
+    env_path: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if disable == Some("0") {
+        return None;
+    }
+    env_path
+        .map(Path::to_path_buf)
+        .or_else(|| home.map(|h| h.join(".xmcp").join("global.db")))
+}
+
+/// [`global_db`] read from the process environment.
+pub fn global_db_from_env() -> Option<PathBuf> {
+    let disable = std::env::var(GLOBAL_ENV).ok();
+    let path = std::env::var_os(GLOBAL_DB_ENV).map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    global_db(disable.as_deref(), path.as_deref(), home.as_deref())
+}
 
 /// Resolve the project root: `--project` > `$XMCP_PROJECT` > nearest
 /// ancestor of `cwd` containing `.xmcp/` or `.git` > `cwd`.
@@ -18,6 +45,28 @@ pub fn resolve(flag: Option<&Path>, env: Option<&Path>, cwd: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn global_db_defaults_under_home() {
+        let got = global_db(None, None, Some(Path::new("/h")));
+        assert_eq!(got, Some(PathBuf::from("/h/.xmcp/global.db")));
+    }
+
+    #[test]
+    fn global_db_env_path_overrides_home() {
+        let got = global_db(None, Some(Path::new("/t/g.db")), Some(Path::new("/h")));
+        assert_eq!(got, Some(PathBuf::from("/t/g.db")));
+    }
+
+    #[test]
+    fn global_db_disabled_or_homeless_is_none() {
+        assert_eq!(
+            global_db(Some("0"), Some(Path::new("/t/g.db")), Some(Path::new("/h"))),
+            None
+        );
+        assert_eq!(global_db(None, None, None), None);
+        assert!(global_db(Some("1"), None, Some(Path::new("/h"))).is_some());
+    }
 
     #[test]
     fn flag_wins_over_env_and_cwd() {

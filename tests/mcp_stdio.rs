@@ -15,7 +15,10 @@ type Client = RunningService<RoleClient, ClientConfig>;
 
 async fn connect(root: &Path, name: &str) -> Client {
     let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_xmcp")).configure(|c| {
-        c.arg("serve").arg("--project").arg(root);
+        c.arg("serve")
+            .arg("--project")
+            .arg(root)
+            .env("XMCP_GLOBAL", "0");
     });
     let transport = TokioChildProcess::new(cmd).unwrap();
     let info = ClientConfig::new(
@@ -186,6 +189,7 @@ fn raw_initialized(root: &Path) -> (std::process::Child, std::process::ChildStdi
         .arg("serve")
         .arg("--project")
         .arg(root)
+        .env("XMCP_GLOBAL", "0")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -277,6 +281,7 @@ fn handshakeless_client_is_registered_from_request_meta() {
         .arg("serve")
         .arg("--project")
         .arg(dir.path())
+        .env("XMCP_GLOBAL", "0")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -317,4 +322,119 @@ fn handshakeless_client_is_registered_from_request_meta() {
     let agent = evs[0].agent_id.expect("connect has an agent");
     assert!(evs.iter().all(|e| e.agent_id == Some(agent)), "{evs:?}");
     assert_eq!(s.agent(agent).unwrap().unwrap().name, "claude-code");
+}
+
+/// Run `calls` (tool name, JSON args) against a fresh `xmcp serve` the way a
+/// 2026-07-28 client does (no handshake), then hang up. Returns each result line.
+fn run_handshakeless(root: &Path, global_db: &Path, calls: &[(&str, &str)]) -> Vec<String> {
+    use std::io::{BufRead, BufReader, Write};
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_xmcp"))
+        .arg("serve")
+        .arg("--project")
+        .arg(root)
+        .env("XMCP_GLOBAL_DB", global_db)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let meta = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"claude-code","version":"9"},"io.modelcontextprotocol/clientCapabilities":{}}"#;
+    let mut lines = Vec::new();
+    for (id, (name, args)) in calls.iter().enumerate() {
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{args},{meta}}}}}"#
+        )
+        .unwrap();
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        lines.push(line);
+    }
+    drop(stdin);
+    child.wait().unwrap();
+    lines
+}
+
+#[test]
+fn global_db_mirrors_activity_from_every_project() {
+    let (a, b, g) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let global = g.path().join("global.db");
+    run_handshakeless(
+        a.path(),
+        &global,
+        &[(
+            "memory_write",
+            r#"{"kind":"note","title":"t","body":"shared"}"#,
+        )],
+    );
+    run_handshakeless(
+        b.path(),
+        &global,
+        &[("memory_search", r#"{"query":"shared"}"#)],
+    );
+
+    // memory stays per project
+    assert_eq!(Store::open(a.path()).unwrap().memory_count().unwrap(), 1);
+    assert_eq!(Store::open(b.path()).unwrap().memory_count().unwrap(), 0);
+
+    let gs = Store::open_path(&global).unwrap();
+    let evs = gs.events_since(0, 100).unwrap();
+    let per_project = |root: &Path| {
+        let root = std::fs::canonicalize(root)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        evs.iter()
+            .filter(|e| {
+                gs.agent(e.agent_id.unwrap())
+                    .unwrap()
+                    .unwrap()
+                    .project
+                    .as_deref()
+                    == Some(root.as_str())
+            })
+            .filter_map(|e| e.kind)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        per_project(a.path()),
+        vec![EventKind::Connect, EventKind::Write, EventKind::Disconnect]
+    );
+    assert_eq!(
+        per_project(b.path()),
+        vec![EventKind::Connect, EventKind::Search, EventKind::Disconnect]
+    );
+    assert_eq!(gs.created_writes().unwrap(), 1);
+}
+
+#[test]
+fn failed_tool_calls_are_not_mirrored() {
+    let (a, g) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let global = g.path().join("global.db");
+    run_handshakeless(a.path(), &global, &[("memory_get", r#"{"id":99}"#)]);
+    let kinds: Vec<_> = Store::open_path(&global)
+        .unwrap()
+        .events_since(0, 100)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| e.kind)
+        .collect();
+    assert_eq!(kinds, vec![EventKind::Connect, EventKind::Disconnect]);
+}
+
+#[test]
+fn unusable_global_db_does_not_break_tools() {
+    let a = tempfile::tempdir().unwrap();
+    let lines = run_handshakeless(
+        a.path(),
+        Path::new("/dev/null/nope/global.db"),
+        &[("memory_write", r#"{"kind":"note","title":"t","body":"b"}"#)],
+    );
+    assert!(lines[0].contains(r#""isError":false"#), "{}", lines[0]);
+    assert_eq!(Store::open(a.path()).unwrap().memory_count().unwrap(), 1);
 }

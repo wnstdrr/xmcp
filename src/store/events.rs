@@ -56,6 +56,8 @@ pub struct Agent {
     pub pid: i64,
     pub started_at: String,
     pub last_seen: String,
+    /// Project root; set for agents in the global activity DB.
+    pub project: Option<String>,
 }
 
 /// Append an event. Call inside the same transaction as the change it records.
@@ -101,16 +103,31 @@ fn agent_from_row(r: &Row) -> rusqlite::Result<Agent> {
         pid: r.get(2)?,
         started_at: r.get(3)?,
         last_seen: r.get(4)?,
+        project: r.get(5)?,
     })
 }
 
-const AGENT_COLS: &str = "id, name, pid, started_at, last_seen";
+const AGENT_COLS: &str = "id, name, pid, started_at, last_seen, project";
 
 impl Store {
     /// Insert an agent row and its `connect` event. Returns the agent id.
     /// Also records a `disconnect` for any connected agent whose process is
     /// gone (killed without a clean shutdown).
     pub fn register_agent(&mut self, name: &str, pid: u32) -> Result<i64> {
+        self.register(name, pid, None)
+    }
+
+    /// [`Store::register_agent`] for the global DB, recording the agent's project.
+    pub fn register_agent_with_project(
+        &mut self,
+        name: &str,
+        pid: u32,
+        project: &str,
+    ) -> Result<i64> {
+        self.register(name, pid, Some(project))
+    }
+
+    fn register(&mut self, name: &str, pid: u32, project: Option<&str>) -> Result<i64> {
         let gone: Vec<i64> = self
             .connected_agents()?
             .into_iter()
@@ -122,8 +139,10 @@ impl Store {
             log_event(&tx, Some(id), EventKind::Disconnect, None, None)?;
         }
         tx.execute(
-            &format!("INSERT INTO agents (name, pid, started_at, last_seen) VALUES (?1, ?2, {NOW}, {NOW})"),
-            params![name, pid],
+            &format!(
+                "INSERT INTO agents (name, pid, started_at, last_seen, project) VALUES (?1, ?2, {NOW}, {NOW}, ?3)"
+            ),
+            params![name, pid, project],
         )?;
         let id = tx.last_insert_rowid();
         log_event(&tx, Some(id), EventKind::Connect, None, None)?;
@@ -168,6 +187,36 @@ impl Store {
         )?;
         let rows = stmt.query_map(params![after, limit], event_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The event most recently logged through this connection.
+    pub fn last_event(&self) -> Result<Option<Event>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, ts, agent_id, kind, memory_id, detail FROM events WHERE id = ?1",
+                [self.conn.last_insert_rowid()],
+                event_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Re-log `ev` (from another store) here under `agent`. Unknown kinds are skipped.
+    pub fn copy_event(&mut self, ev: &Event, agent: Option<i64>) -> Result<()> {
+        let Some(kind) = ev.kind else { return Ok(()) };
+        let tx = self.write_tx()?;
+        log_event(&tx, agent, kind, ev.memory_id, ev.detail.clone())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Writes that created a memory, counted from events (the global DB has no memories).
+    pub fn created_writes(&self) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'write' AND json_extract(detail, '$.created')",
+            [],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn max_event_id(&self) -> Result<i64> {
@@ -220,6 +269,78 @@ mod tests {
             .map(|e| e.agent_id)
             .collect();
         assert_eq!(disconnects, vec![Some(dead)]);
+    }
+
+    #[test]
+    fn agents_can_carry_a_project() {
+        let (_d, mut s) = temp_store();
+        let me = std::process::id();
+        let a = s
+            .register_agent_with_project("claude-code", me, "/r/xmcp")
+            .unwrap();
+        let b = s.register_agent("plain", me).unwrap();
+        assert_eq!(
+            s.agent(a).unwrap().unwrap().project.as_deref(),
+            Some("/r/xmcp")
+        );
+        assert_eq!(s.agent(b).unwrap().unwrap().project, None);
+    }
+
+    #[test]
+    fn open_path_creates_parent_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        Store::open_path(&dir.path().join("a/b/global.db")).unwrap();
+    }
+
+    #[test]
+    fn last_event_copies_into_another_store() {
+        let (_d, mut src) = temp_store();
+        let (_d2, mut dst) = temp_store();
+        let me = std::process::id();
+        let a = src.register_agent("x", me).unwrap();
+        let id = src
+            .memory_write(
+                Some(a),
+                &crate::store::WriteMemory {
+                    kind: "note".into(),
+                    title: "t".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ev = src.last_event().unwrap().unwrap();
+        assert_eq!((ev.kind, ev.memory_id), (Some(EventKind::Write), Some(id)));
+
+        let b = dst.register_agent("x", me).unwrap();
+        dst.copy_event(&ev, Some(b)).unwrap();
+        let got = dst.events_since(1, 10).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (got[0].agent_id, got[0].kind, got[0].memory_id),
+            (Some(b), Some(EventKind::Write), Some(id))
+        );
+        assert_eq!(got[0].detail, ev.detail);
+    }
+
+    #[test]
+    fn created_writes_are_counted_from_events() {
+        let (_d, mut s) = temp_store();
+        let w = crate::store::WriteMemory {
+            kind: "note".into(),
+            title: "t".into(),
+            ..Default::default()
+        };
+        let id = s.memory_write(None, &w).unwrap();
+        s.memory_write(None, &w).unwrap();
+        s.memory_write(
+            None,
+            &crate::store::WriteMemory {
+                id: Some(id),
+                ..w.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(s.created_writes().unwrap(), 2);
     }
 
     #[test]
