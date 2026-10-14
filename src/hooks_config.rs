@@ -5,10 +5,11 @@ use anyhow::{Context, bail};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-pub const EVENTS: [&str; 5] = [
+pub const EVENTS: [&str; 6] = [
     "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
+    "Notification",
     "Stop",
     "SessionEnd",
 ];
@@ -189,6 +190,13 @@ mod tests {
         assert_eq!(s["hooks"]["PreToolUse"][0]["matcher"], "*");
         assert!(s["hooks"]["Stop"][0].get("matcher").is_none());
         assert_eq!(s["model"], "opus");
+    }
+
+    #[test]
+    fn install_covers_notification() {
+        let mut s = existing();
+        install(&mut s, CMD).unwrap();
+        assert_eq!(commands(&s, "Notification"), vec![CMD]);
     }
 
     #[test]

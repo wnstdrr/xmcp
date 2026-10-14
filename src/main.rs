@@ -41,7 +41,7 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum HooksAction {
-    /// Register `xmcp hook` for SessionStart, UserPromptSubmit, PreToolUse, Stop, SessionEnd
+    /// Register `xmcp hook` for SessionStart, UserPromptSubmit, PreToolUse, Notification, Stop, SessionEnd
     Install,
     /// Remove xmcp's hook entries, leaving all others
     Uninstall,

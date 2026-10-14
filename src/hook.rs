@@ -132,7 +132,8 @@ pub fn parse(json: &str, hide_prompts: bool) -> Vec<SessionUpdate> {
             }
             out
         }
-        "Stop" => vec![up(SessionKind::Stop, None, None)],
+        // Notification covers Esc-interrupts and permission prompts: Claude is waiting.
+        "Stop" | "Notification" => vec![up(SessionKind::Stop, None, None)],
         "SessionEnd" => vec![up(SessionKind::End, None, None)],
         _ => vec![],
     }
@@ -300,6 +301,13 @@ mod tests {
     }
 
     #[test]
+    fn notification_means_waiting_for_the_user() {
+        // Esc-interrupts and permission prompts fire Notification, not Stop.
+        let j = r#"{"hook_event_name":"Notification","session_id":"s","cwd":"/r","message":"Claude needs your permission to use Bash"}"#;
+        assert_eq!(kinds(&parse(j, false)), vec![SessionKind::Stop]);
+    }
+
+    #[test]
     fn hidden_prompts() {
         let p = parse(&fixture("UserPromptSubmit"), true);
         assert_eq!(p[0].text.as_deref(), Some("(prompt hidden)"));
@@ -311,7 +319,7 @@ mod tests {
             "",
             "not json",
             "{}",
-            r#"{"hook_event_name":"Notification","session_id":"s"}"#,
+            r#"{"hook_event_name":"PostToolUse","session_id":"s"}"#,
             r#"{"hook_event_name":"PreToolUse","session_id":"s"}"#,
             r#"{"hook_event_name":"Stop"}"#,
         ] {
