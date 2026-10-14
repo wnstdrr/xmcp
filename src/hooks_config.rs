@@ -24,27 +24,40 @@ pub fn settings_path() -> Option<PathBuf> {
         })
 }
 
-/// The hook command for this binary, shell-quoted if needed.
+/// The hook command for this binary: always single-quoted, and `|| true` so a
+/// missing or older binary can never exit 2, which Claude Code treats as "block".
 pub fn hook_command(exe: &Path) -> String {
-    let p = exe.to_string_lossy();
-    if p.contains(|c: char| c.is_whitespace() || "'\"$`\\".contains(c)) {
-        format!("'{}' hook", p.replace('\'', r"'\''"))
-    } else {
-        format!("{p} hook")
-    }
+    format!(
+        "'{}' hook || true",
+        exe.to_string_lossy().replace('\'', r"'\''")
+    )
+}
+
+/// Whether `cmd` runs xmcp's hook: `<path ending in /xmcp> hook`, optionally
+/// single-quoted and/or followed by `|| true`.
+fn is_xmcp_command(cmd: &str) -> bool {
+    let cmd = cmd.trim();
+    let cmd = cmd.strip_suffix("|| true").map_or(cmd, str::trim_end);
+    let Some(exe) = cmd.strip_suffix(" hook") else {
+        return false;
+    };
+    let exe = exe.trim();
+    let exe = match exe.strip_prefix('\'').and_then(|e| e.strip_suffix('\'')) {
+        Some(inner) => inner.replace(r"'\''", "'"),
+        None => exe.to_string(),
+    };
+    Path::new(&exe).file_name().is_some_and(|n| n == "xmcp")
 }
 
 fn is_xmcp_entry(entry: &Value) -> bool {
     entry["hooks"].as_array().is_some_and(|hs| {
-        hs.iter().any(|h| {
-            h["command"]
-                .as_str()
-                .is_some_and(|c| c.contains("xmcp") && c.trim_end().ends_with(" hook"))
-        })
+        hs.iter()
+            .any(|h| h["command"].as_str().is_some_and(is_xmcp_command))
     })
 }
 
-/// Add an xmcp entry under each event that lacks one. Returns whether anything changed.
+/// Add an xmcp entry under each event that lacks one, and point existing xmcp
+/// entries at `command`. Returns whether anything changed.
 pub fn install(settings: &mut Value, command: &str) -> anyhow::Result<bool> {
     let Some(root) = settings.as_object_mut() else {
         bail!("settings is not a JSON object")
@@ -59,7 +72,21 @@ pub fn install(settings: &mut Value, command: &str) -> anyhow::Result<bool> {
         let Some(list) = list.as_array_mut() else {
             bail!("hooks.{ev} is not an array")
         };
-        if list.iter().any(is_xmcp_entry) {
+        let mut found = false;
+        for h in list
+            .iter_mut()
+            .filter_map(|e| e["hooks"].as_array_mut())
+            .flatten()
+        {
+            if h["command"].as_str().is_some_and(is_xmcp_command) {
+                found = true;
+                if h["command"] != command {
+                    h["command"] = json!(command);
+                    changed = true;
+                }
+            }
+        }
+        if found {
             continue;
         }
         let mut entry = json!({ "hooks": [{ "type": "command", "command": command }] });
@@ -120,7 +147,7 @@ pub fn edit_file(
 mod tests {
     use super::*;
 
-    const CMD: &str = "/Users/cc/.cargo/bin/xmcp hook";
+    const CMD: &str = "'/Users/cc/.cargo/bin/xmcp' hook || true";
 
     fn existing() -> Value {
         json!({
@@ -171,7 +198,7 @@ mod tests {
         let mut s = existing();
         install(&mut s, CMD).unwrap();
         let once = s.clone();
-        assert!(!install(&mut s, "/other/path/xmcp hook").unwrap());
+        assert!(!install(&mut s, CMD).unwrap());
         assert_eq!(s, once);
     }
 
@@ -192,15 +219,41 @@ mod tests {
     }
 
     #[test]
-    fn hook_command_quotes_odd_paths() {
+    fn hook_command_is_quoted_and_never_fails() {
         assert_eq!(
             hook_command(Path::new("/usr/local/bin/xmcp")),
-            "/usr/local/bin/xmcp hook"
+            "'/usr/local/bin/xmcp' hook || true"
         );
         assert_eq!(
-            hook_command(Path::new("/My Apps/xmcp")),
-            "'/My Apps/xmcp' hook"
+            hook_command(Path::new("/it's/xmcp")),
+            r"'/it'\''s/xmcp' hook || true"
         );
+        // An older binary without `hook`, or a missing one, must not exit 2 (= "block").
+        for exe in ["/nonexistent/xmcp", "/(odd);path|/xmcp"] {
+            let st = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(hook_command(Path::new(exe)))
+                .status()
+                .unwrap();
+            assert_eq!(st.code(), Some(0), "{exe}");
+        }
+    }
+
+    #[test]
+    fn install_upgrades_an_older_xmcp_command() {
+        let mut s = existing();
+        install(&mut s, "/old/bin/xmcp hook").unwrap();
+        assert!(install(&mut s, CMD).unwrap());
+        for ev in EVENTS {
+            assert_eq!(
+                commands(&s, ev)
+                    .iter()
+                    .filter(|c| c.contains("xmcp"))
+                    .collect::<Vec<_>>(),
+                vec![CMD],
+                "{ev}"
+            );
+        }
     }
 
     #[test]

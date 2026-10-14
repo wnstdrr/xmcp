@@ -129,7 +129,7 @@ fn hooks_install_and_uninstall_round_trip() {
     let cmd = v["hooks"]["Stop"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap();
-    assert!(cmd.ends_with("xmcp hook"), "{cmd}");
+    assert!(cmd.ends_with("/xmcp' hook || true"), "{cmd}");
     assert_eq!(v["hooks"]["SessionStart"].as_array().unwrap().len(), 2);
     assert!(run("uninstall").contains("updated"));
     let back: serde_json::Value =
