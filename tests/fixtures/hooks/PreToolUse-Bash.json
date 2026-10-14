@@ -1,0 +1,16 @@
+{
+ "session_id": "s-1",
+ "cwd": "/r/proj",
+ "prompt_id": "81f6e025-fd11-46c5-9a40-cb16ba1eb99f",
+ "permission_mode": "auto",
+ "effort": {
+  "level": "high"
+ },
+ "hook_event_name": "PreToolUse",
+ "tool_name": "Bash",
+ "tool_input": {
+  "command": "echo hi",
+  "description": "Print hi"
+ },
+ "tool_use_id": "toolu_0175eRdbeqQ1wVV1dzREwHBc"
+}

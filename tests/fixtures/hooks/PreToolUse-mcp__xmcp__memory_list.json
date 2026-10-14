@@ -1,0 +1,17 @@
+{
+ "session_id": "s-1",
+ "cwd": "/r/proj",
+ "prompt_id": "81f6e025-fd11-46c5-9a40-cb16ba1eb99f",
+ "permission_mode": "auto",
+ "effort": {
+  "level": "high"
+ },
+ "hook_event_name": "PreToolUse",
+ "tool_name": "mcp__xmcp__memory_list",
+ "tool_input": {},
+ "tool_use_id": "toolu_01L2PLov52RDpC81jtZqSMwo",
+ "mcp_server": {
+  "name": "xmcp",
+  "source": "user"
+ }
+}

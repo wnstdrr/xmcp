@@ -1,0 +1,8 @@
+{
+ "session_id": "s-1",
+ "cwd": "/r/proj",
+ "prompt_id": "81f6e025-fd11-46c5-9a40-cb16ba1eb99f",
+ "permission_mode": "auto",
+ "hook_event_name": "UserPromptSubmit",
+ "prompt": "First run the shell command: echo hi. Then call the xmcp memory_list tool once. Then reply done."
+}

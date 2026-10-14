@@ -1,0 +1,321 @@
+//! `xmcp hook`: turn Claude Code hook payloads into session updates in the global DB.
+//! Never writes stdout (hook stdout can reach Claude's context) and never fails.
+
+use crate::store::{SessionKind, SessionUpdate, Store};
+use serde::Deserialize;
+use serde_json::Value;
+use std::io::Read;
+use std::path::Path;
+use std::time::Duration;
+
+/// Set to `0` to store `(prompt hidden)` instead of prompt text.
+pub const PROMPTS_ENV: &str = "XMCP_HOOK_PROMPTS";
+const TASK_MAX: usize = 120;
+const ACTION_MAX: usize = 60;
+/// The whole hook gives up after this long.
+const BUDGET: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Default, Deserialize)]
+struct HookInput {
+    #[serde(default)]
+    hook_event_name: String,
+    #[serde(default)]
+    session_id: String,
+    #[serde(default)]
+    cwd: String,
+    prompt: Option<String>,
+    tool_name: Option<String>,
+    tool_input: Option<Value>,
+}
+
+/// One line, at most `max` chars, with `...` when cut (ASCII: the viewer font lacks `…`).
+pub fn truncate(s: &str, max: usize) -> String {
+    let line = s
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if line.chars().count() <= max {
+        line.to_string()
+    } else {
+        let cut: String = line.chars().take(max.saturating_sub(3)).collect();
+        format!("{}...", cut.trim_end())
+    }
+}
+
+pub fn task_summary(prompt: &str, hide: bool) -> String {
+    if hide {
+        "(prompt hidden)".into()
+    } else {
+        truncate(prompt, TASK_MAX)
+    }
+}
+
+/// `<Tool> <key arg>`, e.g. `Edit src/mcp.rs`, `Bash cargo test`, `xmcp memory_write`.
+pub fn action_summary(tool: &str, input: &Value, cwd: &str) -> String {
+    let arg = |k: &str| input.get(k).and_then(Value::as_str);
+    let s = if let Some(rest) = tool.strip_prefix("mcp__") {
+        rest.replacen("__", " ", 1)
+    } else {
+        let detail = match tool {
+            "Edit" | "Write" | "Read" | "NotebookEdit" => {
+                arg("file_path").or(arg("notebook_path")).map(|p| {
+                    Path::new(p)
+                        .strip_prefix(cwd)
+                        .map(|r| r.to_string_lossy().into_owned())
+                        .unwrap_or_else(|_| p.to_string())
+                })
+            }
+            "Bash" => arg("command").map(String::from),
+            "Grep" | "Glob" => arg("pattern").map(String::from),
+            "WebFetch" => arg("url").map(String::from),
+            "WebSearch" => arg("query").map(String::from),
+            "Task" | "Agent" => arg("description").map(String::from),
+            _ => None,
+        };
+        match detail {
+            Some(d) => format!("{tool} {}", truncate(&d, ACTION_MAX)),
+            None => tool.to_string(),
+        }
+    };
+    truncate(&s, ACTION_MAX)
+}
+
+/// Parse one hook payload. A tool call to an xmcp memory tool yields a second
+/// update (`Write`/`Read`) that drives the gliders. Bad input yields nothing.
+pub fn parse(json: &str, hide_prompts: bool) -> Vec<SessionUpdate> {
+    let Ok(h) = serde_json::from_str::<HookInput>(json) else {
+        return vec![];
+    };
+    if h.session_id.is_empty() {
+        return vec![];
+    }
+    let up = |kind, text: Option<String>, created| SessionUpdate {
+        session_id: h.session_id.clone(),
+        project: h.cwd.clone(),
+        kind,
+        text,
+        created,
+    };
+    match h.hook_event_name.as_str() {
+        "SessionStart" => vec![up(SessionKind::Start, None, None)],
+        "UserPromptSubmit" => {
+            vec![up(
+                SessionKind::Prompt,
+                Some(task_summary(
+                    h.prompt.as_deref().unwrap_or(""),
+                    hide_prompts,
+                )),
+                None,
+            )]
+        }
+        "PreToolUse" => {
+            let Some(tool) = h.tool_name.as_deref() else {
+                return vec![];
+            };
+            let input = h.tool_input.clone().unwrap_or(Value::Null);
+            let mut out = vec![up(
+                SessionKind::Tool,
+                Some(action_summary(tool, &input, &h.cwd)),
+                None,
+            )];
+            match tool {
+                "mcp__xmcp__memory_write" => out.push(up(
+                    SessionKind::Write,
+                    None,
+                    Some(input.get("id").is_none_or(Value::is_null)),
+                )),
+                "mcp__xmcp__memory_get" | "mcp__xmcp__memory_list" | "mcp__xmcp__memory_search" => {
+                    out.push(up(SessionKind::Read, None, None))
+                }
+                _ => {}
+            }
+            out
+        }
+        "Stop" => vec![up(SessionKind::Stop, None, None)],
+        "SessionEnd" => vec![up(SessionKind::End, None, None)],
+        _ => vec![],
+    }
+}
+
+/// Entry point for `xmcp hook`: read stdin, record, swallow every error.
+pub fn run() {
+    // A slow or locked DB must never hold up the session.
+    std::thread::spawn(|| {
+        std::thread::sleep(BUDGET);
+        eprintln!("xmcp hook: gave up after {BUDGET:?}");
+        std::process::exit(0);
+    });
+    let Some(db) = crate::root::global_db_from_env() else {
+        return;
+    };
+    let mut input = String::new();
+    if let Err(e) = std::io::stdin().read_to_string(&mut input) {
+        eprintln!("xmcp hook: reading stdin: {e}");
+        return;
+    }
+    let hide = std::env::var(PROMPTS_ENV).as_deref() == Ok("0");
+    let updates = parse(&input, hide);
+    if updates.is_empty() {
+        return;
+    }
+    let mut store = match Store::open_path(&db) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("xmcp hook: {}: {e}", db.display());
+            return;
+        }
+    };
+    for u in &updates {
+        if let Err(e) = store.record_session_event(u) {
+            eprintln!("xmcp hook: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fixture(name: &str) -> String {
+        std::fs::read_to_string(format!(
+            "{}/tests/fixtures/hooks/{name}.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    }
+
+    fn kinds(v: &[SessionUpdate]) -> Vec<SessionKind> {
+        v.iter().map(|u| u.kind).collect()
+    }
+
+    #[test]
+    fn parses_each_captured_event() {
+        assert_eq!(
+            kinds(&parse(&fixture("SessionStart"), false)),
+            vec![SessionKind::Start]
+        );
+        assert_eq!(
+            kinds(&parse(&fixture("Stop"), false)),
+            vec![SessionKind::Stop]
+        );
+        assert_eq!(
+            kinds(&parse(&fixture("SessionEnd"), false)),
+            vec![SessionKind::End]
+        );
+        let p = parse(&fixture("UserPromptSubmit"), false);
+        assert_eq!(kinds(&p), vec![SessionKind::Prompt]);
+        assert_eq!(
+            (p[0].session_id.as_str(), p[0].project.as_str()),
+            ("s-1", "/r/proj")
+        );
+        assert!(
+            p[0].text
+                .as_deref()
+                .unwrap()
+                .starts_with("First run the shell command")
+        );
+        let b = parse(&fixture("PreToolUse-Bash"), false);
+        assert_eq!(b[0].text.as_deref(), Some("Bash echo hi"));
+    }
+
+    #[test]
+    fn xmcp_memory_tools_add_glider_events() {
+        let l = parse(&fixture("PreToolUse-mcp__xmcp__memory_list"), false);
+        assert_eq!(kinds(&l), vec![SessionKind::Tool, SessionKind::Read]);
+        assert_eq!(l[0].text.as_deref(), Some("xmcp memory_list"));
+        let w = |input: Value| {
+            let j = json!({"hook_event_name":"PreToolUse","session_id":"s","cwd":"/r","tool_name":"mcp__xmcp__memory_write","tool_input":input});
+            parse(&j.to_string(), false)
+        };
+        let created = w(json!({"kind":"note","title":"t","body":"b"}));
+        assert_eq!(
+            (created[1].kind, created[1].created),
+            (SessionKind::Write, Some(true))
+        );
+        assert_eq!(
+            w(json!({"id":3,"kind":"note","title":"t","body":"b"}))[1].created,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn action_summaries_per_tool() {
+        let cases = [
+            (
+                "Edit",
+                json!({"file_path":"/r/proj/src/mcp.rs"}),
+                "Edit src/mcp.rs",
+            ),
+            (
+                "Write",
+                json!({"file_path":"/other/x.md"}),
+                "Write /other/x.md",
+            ),
+            (
+                "Read",
+                json!({"file_path":"/r/proj/README.md"}),
+                "Read README.md",
+            ),
+            (
+                "Bash",
+                json!({"command":"cargo test\n&& echo ok"}),
+                "Bash cargo test",
+            ),
+            ("Grep", json!({"pattern":"agent_for"}), "Grep agent_for"),
+            ("Glob", json!({"pattern":"**/*.rs"}), "Glob **/*.rs"),
+            (
+                "WebFetch",
+                json!({"url":"https://x.dev"}),
+                "WebFetch https://x.dev",
+            ),
+            (
+                "WebSearch",
+                json!({"query":"bevy text"}),
+                "WebSearch bevy text",
+            ),
+            (
+                "Agent",
+                json!({"description":"review branch"}),
+                "Agent review branch",
+            ),
+            ("mcp__github__create_pr", json!({}), "github create_pr"),
+            ("TodoWrite", json!({"todos":[]}), "TodoWrite"),
+            ("Edit", json!({}), "Edit"),
+        ];
+        for (tool, input, want) in cases {
+            assert_eq!(action_summary(tool, &input, "/r/proj"), want, "{tool}");
+        }
+    }
+
+    #[test]
+    fn long_and_multiline_text_is_one_short_line() {
+        let long = "x".repeat(300);
+        let t = task_summary(&format!("\n\n  {long}\nsecond"), false);
+        assert_eq!(t.chars().count(), TASK_MAX);
+        assert!(t.ends_with("..."));
+        let a = action_summary("Bash", &json!({"command": long}), "/");
+        assert_eq!(a.chars().count(), ACTION_MAX);
+    }
+
+    #[test]
+    fn hidden_prompts() {
+        let p = parse(&fixture("UserPromptSubmit"), true);
+        assert_eq!(p[0].text.as_deref(), Some("(prompt hidden)"));
+    }
+
+    #[test]
+    fn junk_and_unknown_events_yield_nothing() {
+        for j in [
+            "",
+            "not json",
+            "{}",
+            r#"{"hook_event_name":"Notification","session_id":"s"}"#,
+            r#"{"hook_event_name":"PreToolUse","session_id":"s"}"#,
+            r#"{"hook_event_name":"Stop"}"#,
+        ] {
+            assert!(parse(j, false).is_empty(), "{j}");
+        }
+    }
+}

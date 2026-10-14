@@ -1,0 +1,6 @@
+{
+ "session_id": "s-1",
+ "cwd": "/r/proj",
+ "hook_event_name": "SessionStart",
+ "source": "startup"
+}
