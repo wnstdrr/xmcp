@@ -1,0 +1,212 @@
+use super::{NOW, Result, Store};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    Connect,
+    Disconnect,
+    Write,
+    Read,
+    Search,
+    List,
+}
+
+impl EventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EventKind::Connect => "connect",
+            EventKind::Disconnect => "disconnect",
+            EventKind::Write => "write",
+            EventKind::Read => "read",
+            EventKind::Search => "search",
+            EventKind::List => "list",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "connect" => EventKind::Connect,
+            "disconnect" => EventKind::Disconnect,
+            "write" => EventKind::Write,
+            "read" => EventKind::Read,
+            "search" => EventKind::Search,
+            "list" => EventKind::List,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Event {
+    pub id: i64,
+    pub ts: String,
+    pub agent_id: Option<i64>,
+    /// `None` if the row holds a kind this build doesn't know.
+    pub kind: Option<EventKind>,
+    pub memory_id: Option<i64>,
+    pub detail: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Agent {
+    pub id: i64,
+    pub name: String,
+    pub pid: i64,
+    pub started_at: String,
+    pub last_seen: String,
+}
+
+/// Append an event. Call inside the same transaction as the change it records.
+pub(crate) fn log_event(
+    conn: &Connection,
+    agent: Option<i64>,
+    kind: EventKind,
+    memory_id: Option<i64>,
+    detail: Option<Value>,
+) -> Result<()> {
+    conn.execute(
+        &format!(
+            "INSERT INTO events (ts, agent_id, kind, memory_id, detail) VALUES ({NOW}, ?1, ?2, ?3, ?4)"
+        ),
+        params![agent, kind.as_str(), memory_id, detail.map(|d| d.to_string())],
+    )?;
+    if let Some(id) = agent {
+        conn.execute(
+            &format!("UPDATE agents SET last_seen = {NOW} WHERE id = ?1"),
+            [id],
+        )?;
+    }
+    Ok(())
+}
+
+fn event_from_row(r: &Row) -> rusqlite::Result<Event> {
+    let kind: String = r.get(3)?;
+    let detail: Option<String> = r.get(5)?;
+    Ok(Event {
+        id: r.get(0)?,
+        ts: r.get(1)?,
+        agent_id: r.get(2)?,
+        kind: EventKind::parse(&kind),
+        memory_id: r.get(4)?,
+        detail: detail.and_then(|d| serde_json::from_str(&d).ok()),
+    })
+}
+
+fn agent_from_row(r: &Row) -> rusqlite::Result<Agent> {
+    Ok(Agent {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        pid: r.get(2)?,
+        started_at: r.get(3)?,
+        last_seen: r.get(4)?,
+    })
+}
+
+const AGENT_COLS: &str = "id, name, pid, started_at, last_seen";
+
+impl Store {
+    /// Insert an agent row and its `connect` event. Returns the agent id.
+    pub fn register_agent(&mut self, name: &str, pid: u32) -> Result<i64> {
+        let tx = self.write_tx()?;
+        tx.execute(
+            &format!("INSERT INTO agents (name, pid, started_at, last_seen) VALUES (?1, ?2, {NOW}, {NOW})"),
+            params![name, pid],
+        )?;
+        let id = tx.last_insert_rowid();
+        log_event(&tx, Some(id), EventKind::Connect, None, None)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn disconnect_agent(&mut self, id: i64) -> Result<()> {
+        let tx = self.write_tx()?;
+        log_event(&tx, Some(id), EventKind::Disconnect, None, None)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn agent(&self, id: i64) -> Result<Option<Agent>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {AGENT_COLS} FROM agents WHERE id = ?1"),
+                [id],
+                agent_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Agents with no `disconnect` event, oldest first. Liveness of the pid is
+    /// the caller's concern.
+    pub fn connected_agents(&self) -> Result<Vec<Agent>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {AGENT_COLS} FROM agents a WHERE NOT EXISTS (
+               SELECT 1 FROM events e WHERE e.agent_id = a.id AND e.kind = 'disconnect')
+             ORDER BY id"
+        ))?;
+        let rows = stmt.query_map([], agent_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn events_since(&self, after: i64, limit: u32) -> Result<Vec<Event>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, ts, agent_id, kind, memory_id, detail FROM events
+             WHERE id > ?1 ORDER BY id LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![after, limit], event_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn max_event_id(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::tests::temp_store;
+
+    #[test]
+    fn register_logs_connect_event() {
+        let (_d, mut s) = temp_store();
+        let id = s.register_agent("claude-code", 42).unwrap();
+        let evs = s.events_since(0, 100).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].kind, Some(EventKind::Connect));
+        assert_eq!(evs[0].agent_id, Some(id));
+        let a = s.agent(id).unwrap().unwrap();
+        assert_eq!((a.name.as_str(), a.pid), ("claude-code", 42));
+        assert!(a.started_at.ends_with('Z'));
+    }
+
+    #[test]
+    fn disconnect_removes_from_connected() {
+        let (_d, mut s) = temp_store();
+        let a = s.register_agent("a", 1).unwrap();
+        let b = s.register_agent("b", 2).unwrap();
+        s.disconnect_agent(a).unwrap();
+        let ids: Vec<i64> = s.connected_agents().unwrap().iter().map(|x| x.id).collect();
+        assert_eq!(ids, vec![b]);
+    }
+
+    #[test]
+    fn events_since_respects_cursor_and_limit() {
+        let (_d, mut s) = temp_store();
+        for i in 0..5 {
+            s.register_agent("a", i).unwrap();
+        }
+        assert_eq!(s.max_event_id().unwrap(), 5);
+        let evs = s.events_since(2, 2).unwrap();
+        assert_eq!(evs.iter().map(|e| e.id).collect::<Vec<_>>(), vec![3, 4]);
+    }
+
+    #[test]
+    fn max_event_id_is_zero_when_empty() {
+        let (_d, s) = temp_store();
+        assert_eq!(s.max_event_id().unwrap(), 0);
+    }
+}
