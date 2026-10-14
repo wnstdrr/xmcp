@@ -1,0 +1,141 @@
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use xmcp::store::{SessionKind, Store};
+
+fn fixture(name: &str) -> String {
+    std::fs::read_to_string(format!(
+        "{}/tests/fixtures/hooks/{name}.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
+}
+
+/// Run `xmcp hook` with `input` on stdin; returns (exit code, stdout).
+fn hook(global: &Path, input: &str, extra_env: &[(&str, &str)]) -> (i32, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_xmcp"));
+    cmd.arg("hook")
+        .env("XMCP_GLOBAL_DB", global)
+        .env_remove("XMCP_GLOBAL");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.code().unwrap(),
+        String::from_utf8(out.stdout).unwrap(),
+    )
+}
+
+#[test]
+fn hook_records_a_session_silently() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = dir.path().join("global.db");
+    for f in [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse-Bash",
+        "PreToolUse-mcp__xmcp__memory_list",
+        "Stop",
+    ] {
+        assert_eq!(hook(&g, &fixture(f), &[]), (0, String::new()), "{f}");
+    }
+    let s = Store::open_path(&g).unwrap();
+    let sess = s.session("s-1").unwrap().unwrap();
+    assert_eq!(sess.state, "idle");
+    assert_eq!(sess.action.as_deref(), Some("xmcp memory_list"));
+    assert!(
+        sess.task
+            .unwrap()
+            .starts_with("First run the shell command")
+    );
+    let kinds: Vec<_> = s
+        .session_events_since(0, 50)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| e.kind)
+        .collect();
+    use SessionKind::*;
+    assert_eq!(kinds, vec![Start, Prompt, Tool, Tool, Read, Stop]);
+}
+
+#[test]
+fn hook_survives_garbage_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = dir.path().join("global.db");
+    assert_eq!(hook(&g, "{ not json", &[]), (0, String::new()));
+    assert!(!g.exists(), "junk input must not even create the DB");
+}
+
+#[test]
+fn hook_respects_global_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = dir.path().join("global.db");
+    assert_eq!(
+        hook(&g, &fixture("SessionStart"), &[("XMCP_GLOBAL", "0")]),
+        (0, String::new())
+    );
+    assert!(!g.exists());
+}
+
+#[test]
+fn hook_survives_unwritable_db() {
+    assert_eq!(
+        hook(
+            Path::new("/dev/null/x/global.db"),
+            &fixture("SessionStart"),
+            &[]
+        ),
+        (0, String::new())
+    );
+}
+
+#[test]
+fn hooks_install_and_uninstall_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = dir.path().join("settings.json");
+    let original =
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"other start"}]}]}}"#;
+    std::fs::write(&settings, original).unwrap();
+    let run = |action: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_xmcp"))
+            .args(["hooks", action])
+            .env("CLAUDE_SETTINGS", &settings)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(run("install").contains("updated"));
+    assert!(run("install").contains("already up to date"));
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    let cmd = v["hooks"]["Stop"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert!(cmd.ends_with("xmcp hook"), "{cmd}");
+    assert_eq!(v["hooks"]["SessionStart"].as_array().unwrap().len(), 2);
+    assert!(run("uninstall").contains("updated"));
+    let back: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(
+        back,
+        serde_json::from_str::<serde_json::Value>(original).unwrap()
+    );
+}

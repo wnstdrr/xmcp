@@ -19,6 +19,15 @@ enum Cmd {
         #[arg(long)]
         project: Option<PathBuf>,
     },
+    /// Record a Claude Code hook event (reads hook JSON on stdin; prints nothing)
+    Hook,
+    /// Add or remove xmcp's entries in ~/.claude/settings.json
+    Hooks {
+        #[command(subcommand)]
+        action: HooksAction,
+    },
+    /// How to get the graphical viewer (xmcp-view)
+    View,
     /// Watch agent activity as a Game of Life
     Tui {
         /// Project root (same resolution as `serve`)
@@ -28,6 +37,38 @@ enum Cmd {
         #[arg(long)]
         global: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum HooksAction {
+    /// Register `xmcp hook` for SessionStart, UserPromptSubmit, PreToolUse, Stop, SessionEnd
+    Install,
+    /// Remove xmcp's hook entries, leaving all others
+    Uninstall,
+}
+
+fn hooks(action: HooksAction) -> anyhow::Result<()> {
+    use xmcp::hooks_config as hc;
+    let Some(path) = hc::settings_path() else {
+        anyhow::bail!("no HOME and no $CLAUDE_SETTINGS")
+    };
+    let changed = match action {
+        HooksAction::Install => {
+            let cmd = hc::hook_command(&std::env::current_exe()?);
+            hc::edit_file(&path, |s| hc::install(s, &cmd))?
+        }
+        HooksAction::Uninstall => hc::edit_file(&path, |s| Ok(hc::uninstall(s)))?,
+    };
+    println!(
+        "{}: {}",
+        path.display(),
+        if changed {
+            "updated (backup: settings.json.bak)"
+        } else {
+            "already up to date"
+        }
+    );
+    Ok(())
 }
 
 fn project_root(flag: Option<PathBuf>) -> anyhow::Result<PathBuf> {
@@ -53,6 +94,17 @@ async fn main() -> anyhow::Result<()> {
                 eprintln!("Error: {e:?}");
             }
             std::process::exit(i32::from(result.is_err()));
+        }
+        Cmd::Hook => {
+            xmcp::hook::run();
+            Ok(())
+        }
+        Cmd::Hooks { action } => hooks(action),
+        Cmd::View => {
+            println!("The graphical viewer is a separate binary:");
+            println!("  cargo install --path view   # from the xmcp repo");
+            println!("  xmcp-view [--project DIR]");
+            Ok(())
         }
         Cmd::Tui { global: true, .. } => {
             let Some(db) = xmcp::root::global_db_from_env() else {

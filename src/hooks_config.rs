@@ -1,0 +1,231 @@
+//! `xmcp hooks install|uninstall`: merge xmcp's hook entries into Claude Code's
+//! settings.json without disturbing anything else.
+
+use anyhow::{Context, bail};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+pub const EVENTS: [&str; 5] = [
+    "SessionStart",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "Stop",
+    "SessionEnd",
+];
+/// Overrides the settings file path (tests use it).
+pub const SETTINGS_ENV: &str = "CLAUDE_SETTINGS";
+
+/// `~/.claude/settings.json`, or `$CLAUDE_SETTINGS`.
+pub fn settings_path() -> Option<PathBuf> {
+    std::env::var_os(SETTINGS_ENV)
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude/settings.json"))
+        })
+}
+
+/// The hook command for this binary, shell-quoted if needed.
+pub fn hook_command(exe: &Path) -> String {
+    let p = exe.to_string_lossy();
+    if p.contains(|c: char| c.is_whitespace() || "'\"$`\\".contains(c)) {
+        format!("'{}' hook", p.replace('\'', r"'\''"))
+    } else {
+        format!("{p} hook")
+    }
+}
+
+fn is_xmcp_entry(entry: &Value) -> bool {
+    entry["hooks"].as_array().is_some_and(|hs| {
+        hs.iter().any(|h| {
+            h["command"]
+                .as_str()
+                .is_some_and(|c| c.contains("xmcp") && c.trim_end().ends_with(" hook"))
+        })
+    })
+}
+
+/// Add an xmcp entry under each event that lacks one. Returns whether anything changed.
+pub fn install(settings: &mut Value, command: &str) -> anyhow::Result<bool> {
+    let Some(root) = settings.as_object_mut() else {
+        bail!("settings is not a JSON object")
+    };
+    let hooks = root.entry("hooks").or_insert_with(|| json!({}));
+    let Some(hooks) = hooks.as_object_mut() else {
+        bail!("\"hooks\" is not a JSON object")
+    };
+    let mut changed = false;
+    for ev in EVENTS {
+        let list = hooks.entry(ev).or_insert_with(|| json!([]));
+        let Some(list) = list.as_array_mut() else {
+            bail!("hooks.{ev} is not an array")
+        };
+        if list.iter().any(is_xmcp_entry) {
+            continue;
+        }
+        let mut entry = json!({ "hooks": [{ "type": "command", "command": command }] });
+        if ev == "PreToolUse" {
+            entry["matcher"] = json!("*");
+        }
+        list.push(entry);
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// Remove xmcp entries; drop events left empty. Returns whether anything changed.
+pub fn uninstall(settings: &mut Value) -> bool {
+    let Some(hooks) = settings.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for ev in EVENTS {
+        if let Some(list) = hooks.get_mut(ev).and_then(Value::as_array_mut) {
+            let before = list.len();
+            list.retain(|e| !is_xmcp_entry(e));
+            changed |= list.len() != before;
+            if list.is_empty() && before > 0 {
+                hooks.remove(ev);
+            }
+        }
+    }
+    changed
+}
+
+/// Apply `edit` to the settings file: refuses invalid JSON, backs up before writing.
+pub fn edit_file(
+    path: &Path,
+    edit: impl FnOnce(&mut Value) -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
+    let mut settings = if path.exists() {
+        let raw =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        serde_json::from_str(&raw)
+            .with_context(|| format!("{} is not valid JSON; left untouched", path.display()))?
+    } else {
+        json!({})
+    };
+    if !edit(&mut settings)? {
+        return Ok(false);
+    }
+    if path.exists() {
+        std::fs::copy(path, path.with_extension("json.bak"))?;
+    } else if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, serde_json::to_string_pretty(&settings)? + "\n")?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CMD: &str = "/Users/cc/.cargo/bin/xmcp hook";
+
+    fn existing() -> Value {
+        json!({
+            "model": "opus",
+            "hooks": {
+                "SessionStart": [{ "hooks": [{ "type": "command", "command": "superpowers start" }] }],
+                "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "other prompt-hook" }] }]
+            }
+        })
+    }
+
+    fn commands(v: &Value, ev: &str) -> Vec<String> {
+        v["hooks"][ev]
+            .as_array()
+            .map(|l| {
+                l.iter()
+                    .flat_map(|e| {
+                        e["hooks"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|h| h["command"].as_str().unwrap().to_string())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn install_merges_alongside_existing_hooks() {
+        let mut s = existing();
+        assert!(install(&mut s, CMD).unwrap());
+        assert_eq!(commands(&s, "SessionStart"), vec!["superpowers start", CMD]);
+        assert_eq!(
+            commands(&s, "UserPromptSubmit"),
+            vec!["other prompt-hook", CMD]
+        );
+        for ev in ["PreToolUse", "Stop", "SessionEnd"] {
+            assert_eq!(commands(&s, ev), vec![CMD], "{ev}");
+        }
+        assert_eq!(s["hooks"]["PreToolUse"][0]["matcher"], "*");
+        assert!(s["hooks"]["Stop"][0].get("matcher").is_none());
+        assert_eq!(s["model"], "opus");
+    }
+
+    #[test]
+    fn install_twice_is_a_no_op() {
+        let mut s = existing();
+        install(&mut s, CMD).unwrap();
+        let once = s.clone();
+        assert!(!install(&mut s, "/other/path/xmcp hook").unwrap());
+        assert_eq!(s, once);
+    }
+
+    #[test]
+    fn uninstall_removes_only_xmcp_entries() {
+        let mut s = existing();
+        install(&mut s, CMD).unwrap();
+        assert!(uninstall(&mut s));
+        assert_eq!(s, existing());
+        assert!(!uninstall(&mut s));
+    }
+
+    #[test]
+    fn rejects_non_object_shapes() {
+        assert!(install(&mut json!([]), CMD).is_err());
+        assert!(install(&mut json!({"hooks": []}), CMD).is_err());
+        assert!(install(&mut json!({"hooks": {"Stop": {}}}), CMD).is_err());
+    }
+
+    #[test]
+    fn hook_command_quotes_odd_paths() {
+        assert_eq!(
+            hook_command(Path::new("/usr/local/bin/xmcp")),
+            "/usr/local/bin/xmcp hook"
+        );
+        assert_eq!(
+            hook_command(Path::new("/My Apps/xmcp")),
+            "'/My Apps/xmcp' hook"
+        );
+    }
+
+    #[test]
+    fn edit_file_backs_up_and_refuses_bad_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("settings.json");
+        std::fs::write(&p, existing().to_string()).unwrap();
+        assert!(edit_file(&p, |s| install(s, CMD)).unwrap());
+        let bak: Value =
+            serde_json::from_str(&std::fs::read_to_string(p.with_extension("json.bak")).unwrap())
+                .unwrap();
+        assert_eq!(bak, existing());
+        assert!(!edit_file(&p, |s| install(s, CMD)).unwrap());
+
+        std::fs::write(&p, "{ nope").unwrap();
+        assert!(edit_file(&p, |s| install(s, CMD)).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{ nope");
+    }
+
+    #[test]
+    fn edit_file_creates_missing_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(".claude/settings.json");
+        assert!(edit_file(&p, |s| install(s, CMD)).unwrap());
+        let s: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(commands(&s, "Stop"), vec![CMD]);
+    }
+}
