@@ -8,13 +8,47 @@ same project share one SQLite file (`<project>/.xmcp/xmcp.db`), so a decision
 one agent records is searchable by the others. `xmcp tui` watches that file and
 animates the activity.
 
+## Quick start: watch every Claude session
+
+```sh
+# 1. Install both binaries (once). The viewer's first build takes a few minutes.
+cd /path/to/xmcp
+cargo install --path .        # xmcp: MCP server, hooks, TUI
+cargo install --path view     # xmcp-view: graphical (Bevy) viewer
+
+# 2. Put ~/.cargo/bin on your PATH (Homebrew's Rust doesn't).
+echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
+
+# 3. Register the hooks so every Claude Code session reports what it's doing (once).
+xmcp hooks install
+
+# 4. Optional: give every session the shared-memory MCP tools (needed for memory gliders).
+claude mcp add --scope user xmcp -- ~/.cargo/bin/xmcp serve
+
+# 5. Open the viewer, then use Claude in any repo.
+xmcp-view
+```
+
+Sessions that are already running show up on their next prompt; new sessions
+show up when they start. To check that the hooks are firing:
+
+```sh
+sqlite3 -column ~/.xmcp/global.db \
+  "select substr(id,1,8) id, project, state, task, action from sessions order by last_seen desc limit 10"
+```
+
+If no rows appear, check that `~/.claude/settings.json` has `xmcp' hook || true`
+entries and start a new Claude session. `xmcp hooks uninstall` removes only
+xmcp's entries. See [Graphical view](#graphical-view-xmcp-view) for details.
+
 ## Install
 
 ```sh
 cargo install --path .
 ```
 
-This installs `xmcp` to `~/.cargo/bin`. Make sure that directory is on your `PATH`;
+This installs `xmcp` to `~/.cargo/bin`. For the graphical viewer, also run
+`cargo install --path view`, which installs `xmcp-view`. Make sure that directory is on your `PATH`;
 Homebrew's Rust doesn't add it. If you can't, use the absolute path
 (`~/.cargo/bin/xmcp`, expanded) as the MCP `command`.
 
@@ -113,11 +147,18 @@ and has a thought card with the session's **task** (latest prompt) and its
 or `waiting for you` when Claude has finished its turn.
 
 ```sh
-xmcp hooks install          # once: adds `xmcp hook` to ~/.claude/settings.json (backup: settings.json.bak)
 cargo install --path view   # once: builds the viewer (Bevy; takes a few minutes)
+xmcp hooks install          # once: registers the hooks (see below)
 xmcp-view                   # every session, every project
 xmcp-view --project ~/code/myapp   # only sessions working under that directory
 ```
+
+`xmcp hooks install` merges one entry per event into `~/.claude/settings.json`
+(or `$CLAUDE_SETTINGS`): `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
+`Notification`, `Stop` and `SessionEnd`. Each entry runs
+`'<path>/xmcp' hook || true`. Your other hooks are kept, the previous file is
+saved as `settings.json.bak`, and re-running it updates the path if the binary
+moved. Run it again after moving or reinstalling `xmcp` somewhere else.
 
 - Sessions appear when they start (or on their next prompt/tool call if they
   started before the hooks were installed). Activity reseeds a session's
