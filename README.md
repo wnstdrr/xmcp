@@ -53,6 +53,12 @@ would start two servers and show up as two agents.
 claude mcp add xmcp -- xmcp serve --project /abs/path/to/repo
 ```
 
+### Install Locally
+
+```bash
+sudo cargo install --path . --root /usr/local   # installs /usr/local/bin/xmcp
+```
+
 ### Codex
 
 `~/.codex/config.toml`:
