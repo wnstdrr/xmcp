@@ -266,3 +266,55 @@ fn eof_during_handshake_records_disconnect() {
         vec![EventKind::Connect, EventKind::Disconnect]
     );
 }
+
+/// 2026-07-28 clients (e.g. Claude Code) skip `initialize` and send their
+/// identity in each request's `_meta`.
+#[test]
+fn handshakeless_client_is_registered_from_request_meta() {
+    use std::io::{BufRead, BufReader, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_xmcp"))
+        .arg("serve")
+        .arg("--project")
+        .arg(dir.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let meta = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"claude-code","version":"9"},"io.modelcontextprotocol/clientCapabilities":{}}"#;
+    for (id, call) in [
+        (
+            1,
+            r#""name":"memory_write","arguments":{"kind":"note","title":"t","body":"b"}"#,
+        ),
+        (2, r#""name":"memory_search","arguments":{"query":"b"}"#),
+    ] {
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{{call},{meta}}}}}"#
+        )
+        .unwrap();
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        assert!(line.contains(r#""isError":false"#), "{line}");
+    }
+    drop(stdin);
+    child.wait().unwrap();
+
+    let s = Store::open(dir.path()).unwrap();
+    let evs = s.events_since(0, 100).unwrap();
+    assert_eq!(
+        evs.iter().filter_map(|e| e.kind).collect::<Vec<_>>(),
+        vec![
+            EventKind::Connect,
+            EventKind::Write,
+            EventKind::Search,
+            EventKind::Disconnect
+        ]
+    );
+    let agent = evs[0].agent_id.expect("connect has an agent");
+    assert!(evs.iter().all(|e| e.agent_id == Some(agent)), "{evs:?}");
+    assert_eq!(s.agent(agent).unwrap().unwrap().name, "claude-code");
+}

@@ -1,9 +1,9 @@
 use crate::store::{ListFilter, Store, StoreError, WriteMemory};
 use rmcp::{
-    ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
+    ErrorData as McpError, Peer, RoleServer, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
-        CallToolResult, ContentBlock, InitializeRequestParams, InitializeResult,
+        CallToolResult, ContentBlock, InitializeRequestParams, InitializeResult, RequestMetaObject,
         ServerCapabilities, ServerConfig,
     },
     service::RequestContext,
@@ -85,6 +85,39 @@ impl XmcpServer {
         self.agent.get().copied()
     }
 
+    /// This session's agent id, registering it on first use. Legacy clients
+    /// register in `initialize`; 2026-07-28 clients skip the handshake and
+    /// send their identity in each request's `_meta`.
+    fn agent_for(&self, meta: &RequestMetaObject, peer: &Peer<RoleServer>) -> Option<i64> {
+        if let Some(id) = self.agent_id() {
+            return Some(id);
+        }
+        let name = meta
+            .client_info()
+            .or_else(|| peer.peer_info().map(|p| p.client_info.clone()))
+            .map(|i| i.name)
+            .unwrap_or_else(|| "agent".into());
+        self.register(&name)
+    }
+
+    fn register(&self, name: &str) -> Option<i64> {
+        let mut store = self.store.lock().unwrap();
+        // Re-check under the lock: concurrent first requests must register once.
+        if let Some(id) = self.agent_id() {
+            return Some(id);
+        }
+        match store.register_agent(name, std::process::id()) {
+            Ok(id) => {
+                let _ = self.agent.set(id);
+                Some(id)
+            }
+            Err(e) => {
+                tracing::error!("registering agent: {e}");
+                None
+            }
+        }
+    }
+
     /// Record the disconnect for this session's agent, if it registered.
     pub fn finish(&self) {
         if let Some(id) = self.agent_id()
@@ -99,8 +132,11 @@ impl XmcpServer {
     )]
     async fn memory_write(
         &self,
+        meta: RequestMetaObject,
+        peer: Peer<RoleServer>,
         Parameters(a): Parameters<WriteArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let agent = self.agent_for(&meta, &peer);
         let w = WriteMemory {
             id: a.id,
             kind: a.kind,
@@ -108,16 +144,19 @@ impl XmcpServer {
             body: a.body,
             tags: a.tags,
         };
-        let r = self.store.lock().unwrap().memory_write(self.agent_id(), &w);
+        let r = self.store.lock().unwrap().memory_write(agent, &w);
         to_result(r.map(|id| serde_json::json!({ "id": id })))
     }
 
     #[tool(description = "Fetch one project memory by id, including its body.")]
     async fn memory_get(
         &self,
+        meta: RequestMetaObject,
+        peer: Peer<RoleServer>,
         Parameters(a): Parameters<GetArgs>,
     ) -> Result<CallToolResult, McpError> {
-        to_result(self.store.lock().unwrap().memory_get(self.agent_id(), a.id))
+        let agent = self.agent_for(&meta, &peer);
+        to_result(self.store.lock().unwrap().memory_get(agent, a.id))
     }
 
     #[tool(
@@ -125,14 +164,17 @@ impl XmcpServer {
     )]
     async fn memory_list(
         &self,
+        meta: RequestMetaObject,
+        peer: Peer<RoleServer>,
         Parameters(a): Parameters<ListArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let agent = self.agent_for(&meta, &peer);
         let f = ListFilter {
             kind: a.kind,
             tag: a.tag,
             limit: a.limit,
         };
-        to_result(self.store.lock().unwrap().memory_list(self.agent_id(), &f))
+        to_result(self.store.lock().unwrap().memory_list(agent, &f))
     }
 
     #[tool(
@@ -140,13 +182,16 @@ impl XmcpServer {
     )]
     async fn memory_search(
         &self,
+        meta: RequestMetaObject,
+        peer: Peer<RoleServer>,
         Parameters(a): Parameters<SearchArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let agent = self.agent_for(&meta, &peer);
         to_result(
             self.store
                 .lock()
                 .unwrap()
-                .memory_search(self.agent_id(), &a.query, a.limit),
+                .memory_search(agent, &a.query, a.limit),
         )
     }
 }
@@ -163,20 +208,7 @@ impl ServerHandler for XmcpServer {
         request: InitializeRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<InitializeResult, McpError> {
-        if self.agent.get().is_none() {
-            let name = &request.client_info.name;
-            match self
-                .store
-                .lock()
-                .unwrap()
-                .register_agent(name, std::process::id())
-            {
-                Ok(id) => {
-                    let _ = self.agent.set(id);
-                }
-                Err(e) => tracing::error!("registering agent: {e}"),
-            }
-        }
+        self.register(&request.client_info.name);
         context.peer.set_peer_info(request.clone());
         self.negotiate_initialize(&request)
     }
