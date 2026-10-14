@@ -1,4 +1,5 @@
 use super::{NOW, Result, Store};
+use crate::pid::pid_alive;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
 
@@ -107,8 +108,19 @@ const AGENT_COLS: &str = "id, name, pid, started_at, last_seen";
 
 impl Store {
     /// Insert an agent row and its `connect` event. Returns the agent id.
+    /// Also records a `disconnect` for any connected agent whose process is
+    /// gone (killed without a clean shutdown).
     pub fn register_agent(&mut self, name: &str, pid: u32) -> Result<i64> {
+        let gone: Vec<i64> = self
+            .connected_agents()?
+            .into_iter()
+            .filter(|a| !pid_alive(a.pid))
+            .map(|a| a.id)
+            .collect();
         let tx = self.write_tx()?;
+        for id in gone {
+            log_event(&tx, Some(id), EventKind::Disconnect, None, None)?;
+        }
         tx.execute(
             &format!("INSERT INTO agents (name, pid, started_at, last_seen) VALUES (?1, ?2, {NOW}, {NOW})"),
             params![name, pid],
@@ -194,10 +206,27 @@ mod tests {
     }
 
     #[test]
+    fn register_closes_out_agents_whose_process_is_gone() {
+        let (_d, mut s) = temp_store();
+        let dead = s.register_agent("crashed", i32::MAX as u32).unwrap();
+        let live = s.register_agent("live", std::process::id()).unwrap();
+        let ids: Vec<i64> = s.connected_agents().unwrap().iter().map(|x| x.id).collect();
+        assert_eq!(ids, vec![live]);
+        let disconnects: Vec<_> = s
+            .events_since(0, 100)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == Some(EventKind::Disconnect))
+            .map(|e| e.agent_id)
+            .collect();
+        assert_eq!(disconnects, vec![Some(dead)]);
+    }
+
+    #[test]
     fn events_since_respects_cursor_and_limit() {
         let (_d, mut s) = temp_store();
-        for i in 0..5 {
-            s.register_agent("a", i).unwrap();
+        for _ in 0..5 {
+            s.register_agent("a", std::process::id()).unwrap();
         }
         assert_eq!(s.max_event_id().unwrap(), 5);
         let evs = s.events_since(2, 2).unwrap();
