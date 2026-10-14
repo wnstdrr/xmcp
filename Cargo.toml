@@ -1,3 +1,6 @@
+[workspace]
+members = ["."]
+
 [package]
 name = "xmcp"
 version = "0.1.0"
@@ -21,3 +24,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rmcp = { version = "3.5.1", features = ["client", "transport-child-process"] }
 tempfile = "3"
 tokio = { version = "1", features = ["process"] }
+
