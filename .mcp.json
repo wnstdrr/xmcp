@@ -1,5 +1,0 @@
-{
-  "mcpServers": {
-    "xmcp": { "command": "xmcp", "args": ["serve"] }
-  }
-}

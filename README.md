@@ -20,7 +20,17 @@ Homebrew's Rust doesn't add it. If you can't, use the absolute path
 
 ## Configure your agents
 
-### Claude Code (project scope, recommended)
+### Claude Code (user scope: every session, recommended)
+
+```sh
+claude mcp add --scope user xmcp -- ~/.cargo/bin/xmcp serve
+```
+
+Every Claude Code session on this machine then gets xmcp. Memory still goes to
+the session's own project (see root resolution below), and activity is also
+mirrored to the global view.
+
+### Claude Code (project scope)
 
 Commit a `.mcp.json` at the repo root:
 
@@ -35,6 +45,9 @@ Commit a `.mcp.json` at the repo root:
 or run `claude mcp add --scope project xmcp -- xmcp serve`.
 
 ### Claude Code (user scope, pinned project)
+
+Don't register both a user-scope and a project-scope `xmcp`: every session
+would start two servers and show up as two agents.
 
 ```sh
 claude mcp add xmcp -- xmcp serve --project /abs/path/to/repo
@@ -66,6 +79,24 @@ cd ~/code/myapp && xmcp tui
 
 The TUI shows "waiting for agents…" until the first agent creates the DB. It is
 live-only: it animates what happens after it starts.
+
+### Global view: every project at once
+
+```sh
+xmcp tui --global
+```
+
+Every `xmcp serve` also copies its agents and events (not memory contents) into
+`~/.xmcp/global.db`. The global view shows every active agent from every project
+around one shared nucleus, labelled `<project-dir>/<client>`, e.g.
+`xmcp/claude-code`. The nucleus counts memories created anywhere.
+
+- `XMCP_GLOBAL_DB=/path/global.db` uses a different global file.
+- `XMCP_GLOBAL=0` turns the mirror off for that server.
+- Mirroring is best-effort: if the global DB can't be written, tools keep
+  working and a warning goes to stderr.
+- Clients on the 2026-07-28 protocol (Claude Code) skip the MCP handshake, so an
+  agent appears on its first tool call, not when the session starts.
 
 ### Keys
 
