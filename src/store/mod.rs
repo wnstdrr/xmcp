@@ -1,8 +1,10 @@
 mod events;
 mod memory;
+mod sessions;
 
 pub use events::{Agent, Event, EventKind};
 pub use memory::{ListFilter, Memory, MemorySummary, SearchHit, WriteMemory};
+pub use sessions::{Session, SessionEvent, SessionKind, SessionUpdate};
 
 use rusqlite::{Connection, TransactionBehavior};
 use std::path::{Path, PathBuf};
@@ -25,7 +27,11 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 /// SQL expression producing an RFC 3339 UTC timestamp with milliseconds.
 pub(crate) const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 
-const MIGRATIONS: &[&str] = &[include_str!("v1.sql"), include_str!("v2.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("v1.sql"),
+    include_str!("v2.sql"),
+    include_str!("v3.sql"),
+];
 
 fn is_busy(e: &rusqlite::Error) -> bool {
     matches!(

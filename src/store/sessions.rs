@@ -1,0 +1,321 @@
+//! Claude Code sessions as reported by hooks (`xmcp hook`), kept in the global DB.
+
+use super::{NOW, Result, Store};
+use rusqlite::{OptionalExtension, Row, params};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionKind {
+    Start,
+    Prompt,
+    Tool,
+    Stop,
+    End,
+    /// xmcp memory_write seen in a tool call
+    Write,
+    /// xmcp memory_get/list/search seen in a tool call
+    Read,
+}
+
+impl SessionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionKind::Start => "start",
+            SessionKind::Prompt => "prompt",
+            SessionKind::Tool => "tool",
+            SessionKind::Stop => "stop",
+            SessionKind::End => "end",
+            SessionKind::Write => "write",
+            SessionKind::Read => "read",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "start" => SessionKind::Start,
+            "prompt" => SessionKind::Prompt,
+            "tool" => SessionKind::Tool,
+            "stop" => SessionKind::Stop,
+            "end" => SessionKind::End,
+            "write" => SessionKind::Write,
+            "read" => SessionKind::Read,
+            _ => return None,
+        })
+    }
+}
+
+/// One hook observation to record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionUpdate {
+    pub session_id: String,
+    /// The session's cwd; stored as `project` the first time a session is seen.
+    pub project: String,
+    pub kind: SessionKind,
+    /// Task (prompt) or action (tool) summary.
+    pub text: Option<String>,
+    /// Write events: whether a new memory was created.
+    pub created: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Session {
+    pub id: String,
+    pub project: String,
+    pub started_at: String,
+    pub last_seen: String,
+    pub task: Option<String>,
+    pub action: Option<String>,
+    /// `working`, `idle` or `ended`
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionEvent {
+    pub id: i64,
+    pub ts: String,
+    pub session_id: String,
+    pub kind: Option<SessionKind>,
+    pub text: Option<String>,
+    pub created: Option<bool>,
+}
+
+const SESSION_COLS: &str = "id, project, started_at, last_seen, task, action, state";
+
+fn session_from_row(r: &Row) -> rusqlite::Result<Session> {
+    Ok(Session {
+        id: r.get(0)?,
+        project: r.get(1)?,
+        started_at: r.get(2)?,
+        last_seen: r.get(3)?,
+        task: r.get(4)?,
+        action: r.get(5)?,
+        state: r.get(6)?,
+    })
+}
+
+fn event_from_row(r: &Row) -> rusqlite::Result<SessionEvent> {
+    let kind: String = r.get(3)?;
+    Ok(SessionEvent {
+        id: r.get(0)?,
+        ts: r.get(1)?,
+        session_id: r.get(2)?,
+        kind: SessionKind::parse(&kind),
+        text: r.get(4)?,
+        created: r.get(5)?,
+    })
+}
+
+impl Store {
+    /// Apply one hook observation: upsert the session, move its state and log the event.
+    pub fn record_session_event(&mut self, u: &SessionUpdate) -> Result<()> {
+        let tx = self.write_tx()?;
+        tx.execute(
+            &format!(
+                "INSERT INTO sessions (id, project, started_at, last_seen, state)
+                 VALUES (?1, ?2, {NOW}, {NOW}, 'working')
+                 ON CONFLICT(id) DO UPDATE SET last_seen = {NOW}"
+            ),
+            params![u.session_id, u.project],
+        )?;
+        let set = match u.kind {
+            SessionKind::Start | SessionKind::Write | SessionKind::Read => "state = 'working'",
+            SessionKind::Prompt => "state = 'working', task = ?2, action = NULL",
+            SessionKind::Tool => "state = 'working', action = ?2",
+            SessionKind::Stop => "state = 'idle'",
+            SessionKind::End => "state = 'ended'",
+        };
+        // ?2 is bound for every kind; statements that don't use it ignore it.
+        tx.execute(
+            &format!("UPDATE sessions SET {set} WHERE id = ?1 AND ?2 IS ?2"),
+            params![u.session_id, u.text],
+        )?;
+        tx.execute(
+            &format!(
+                "INSERT INTO session_events (ts, session_id, kind, text, created) VALUES ({NOW}, ?1, ?2, ?3, ?4)"
+            ),
+            params![u.session_id, u.kind.as_str(), u.text, u.created],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn session(&self, id: &str) -> Result<Option<Session>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {SESSION_COLS} FROM sessions WHERE id = ?1"),
+                [id],
+                session_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Sessions not ended and seen within `max_idle_minutes`, oldest first.
+    pub fn sessions_active(&self, max_idle_minutes: u32) -> Result<Vec<Session>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {SESSION_COLS} FROM sessions
+             WHERE state != 'ended' AND (julianday('now') - julianday(last_seen)) * 1440 < ?1
+             ORDER BY started_at, id"
+        ))?;
+        let rows = stmt.query_map([max_idle_minutes], session_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn session_events_since(&self, after: i64, limit: u32) -> Result<Vec<SessionEvent>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, ts, session_id, kind, text, created FROM session_events
+             WHERE id > ?1 ORDER BY id LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![after, limit], event_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn max_session_event_id(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM session_events", [], |r| {
+                r.get(0)
+            })?)
+    }
+
+    /// Memories created by hook-observed writes (the global nucleus size).
+    pub fn created_session_writes(&self) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM session_events WHERE kind = 'write' AND created = 1",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::tests::temp_store;
+
+    fn up(kind: SessionKind, text: Option<&str>) -> SessionUpdate {
+        SessionUpdate {
+            session_id: "s-1".into(),
+            project: "/r/proj".into(),
+            kind,
+            text: text.map(String::from),
+            created: None,
+        }
+    }
+
+    #[test]
+    fn first_event_creates_working_session() {
+        let (_d, mut s) = temp_store();
+        s.record_session_event(&up(SessionKind::Start, None))
+            .unwrap();
+        let x = s.session("s-1").unwrap().unwrap();
+        assert_eq!(
+            (x.project.as_str(), x.state.as_str()),
+            ("/r/proj", "working")
+        );
+        assert_eq!((x.task, x.action), (None, None));
+    }
+
+    #[test]
+    fn prompt_sets_task_and_clears_action() {
+        let (_d, mut s) = temp_store();
+        s.record_session_event(&up(SessionKind::Tool, Some("Bash ls")))
+            .unwrap();
+        s.record_session_event(&up(SessionKind::Prompt, Some("fix auth")))
+            .unwrap();
+        let x = s.session("s-1").unwrap().unwrap();
+        assert_eq!(
+            (x.task.as_deref(), x.action.as_deref()),
+            (Some("fix auth"), None)
+        );
+    }
+
+    #[test]
+    fn tool_sets_action_keeps_task() {
+        let (_d, mut s) = temp_store();
+        s.record_session_event(&up(SessionKind::Prompt, Some("fix auth")))
+            .unwrap();
+        s.record_session_event(&up(SessionKind::Tool, Some("Edit src/a.rs")))
+            .unwrap();
+        let x = s.session("s-1").unwrap().unwrap();
+        assert_eq!(
+            (x.task.as_deref(), x.action.as_deref()),
+            (Some("fix auth"), Some("Edit src/a.rs"))
+        );
+    }
+
+    #[test]
+    fn stop_idles_end_ends_and_prompt_revives() {
+        let (_d, mut s) = temp_store();
+        let state = |s: &Store| s.session("s-1").unwrap().unwrap().state;
+        s.record_session_event(&up(SessionKind::Stop, None))
+            .unwrap();
+        assert_eq!(state(&s), "idle");
+        s.record_session_event(&up(SessionKind::Prompt, Some("again")))
+            .unwrap();
+        assert_eq!(state(&s), "working");
+        s.record_session_event(&up(SessionKind::End, None)).unwrap();
+        assert_eq!(state(&s), "ended");
+    }
+
+    #[test]
+    fn project_is_kept_from_first_sight() {
+        let (_d, mut s) = temp_store();
+        s.record_session_event(&up(SessionKind::Start, None))
+            .unwrap();
+        let mut moved = up(SessionKind::Tool, Some("Bash cd"));
+        moved.project = "/elsewhere".into();
+        s.record_session_event(&moved).unwrap();
+        assert_eq!(s.session("s-1").unwrap().unwrap().project, "/r/proj");
+    }
+
+    #[test]
+    fn events_since_cursor_and_created_count() {
+        let (_d, mut s) = temp_store();
+        s.record_session_event(&up(SessionKind::Start, None))
+            .unwrap();
+        let mut w = up(SessionKind::Write, None);
+        w.created = Some(true);
+        s.record_session_event(&w).unwrap();
+        w.created = Some(false);
+        s.record_session_event(&w).unwrap();
+        assert_eq!(s.max_session_event_id().unwrap(), 3);
+        let evs = s.session_events_since(1, 10).unwrap();
+        assert_eq!(
+            evs.iter().map(|e| e.kind).collect::<Vec<_>>(),
+            vec![Some(SessionKind::Write); 2]
+        );
+        assert_eq!(evs[0].created, Some(true));
+        assert_eq!(s.created_session_writes().unwrap(), 1);
+    }
+
+    #[test]
+    fn active_excludes_ended_and_stale() {
+        let (_d, mut s) = temp_store();
+        s.record_session_event(&up(SessionKind::Start, None))
+            .unwrap();
+        let mut other = up(SessionKind::Start, None);
+        other.session_id = "s-2".into();
+        s.record_session_event(&other).unwrap();
+        other.kind = SessionKind::End;
+        s.record_session_event(&other).unwrap();
+        s.record_session_event(&{
+            let mut u = up(SessionKind::Start, None);
+            u.session_id = "s-3".into();
+            u
+        })
+        .unwrap();
+        s.conn
+            .execute(
+                "UPDATE sessions SET last_seen = '2000-01-01T00:00:00.000Z' WHERE id = 's-3'",
+                [],
+            )
+            .unwrap();
+        let ids: Vec<String> = s
+            .sessions_active(30)
+            .unwrap()
+            .into_iter()
+            .map(|x| x.id)
+            .collect();
+        assert_eq!(ids, vec!["s-1"]);
+    }
+}
