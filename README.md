@@ -146,7 +146,10 @@ moved. Run it again after moving or reinstalling `xmcp` somewhere else.
 | Key | Action |
 |---|---|
 | `space` | pause / resume |
-| `+` / `-` | double / halve speed (1–60 Hz, default 10) |
+| `+` / `-` | double / halve speed (1–1024 Hz, default 10; above the frame rate several generations run per frame, at most 64) |
+| `n` | step one generation while paused (hold to keep stepping) |
+| `a` | colour cells by age (newborn lighter, long-lived darker) |
+| `g` | show / hide the population graph |
 | `q` / `Esc` | quit |
 | `l` | show / hide the conversation log |
 | `PgUp` / `PgDn` / `End` | scroll the log back / forward / to live |
@@ -172,7 +175,8 @@ keys type into the query rather than acting as shortcuts.
 ### Legend
 
 - **Colony**: each session's colored cells, on a diagonal around the center. Activity reseeds it.
-- **Card stats**: `gen` is generations since the session's colony appeared (frozen when it ends); `pop` is its live cells.
+- **Card stats**: `gen` is generations since the session's colony appeared (frozen when it ends); `pop` is its live cells. A suffix appears once the colony settles: `still` (unchanging), `pN` (oscillates with period N in place), `ship pN` (repeats every N generations while moving). A colony's in-flight gliders count as part of it, so it reads as settled only once they land.
+- **Ties**: a newborn whose three parents are all different colours takes the colour with the fewest live cells (the underdog).
 - **Nucleus**: the white square in the center. It holds one 2×2 block per memory created while hooks were recording.
 - **Glider (agent color)**: a `memory_write` travelling to the nucleus.
 - **Glider (white)**: a read (`memory_get`, `memory_list`, `memory_search`) travelling back to the session.
