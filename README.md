@@ -227,21 +227,24 @@ cargo bench -p xmcp --bench life --bench store   # Life + SQLite store
 cargo bench -p xmcp-view --bench view            # viewer (builds Bevy in release once)
 ```
 
-Baseline (Apple M5 Pro, 2026-10-15; default 1280x800 world = 426x266 cells):
+Results (Apple M5 Pro, 2026-10-15; default 1280x800 world = 426x266 cells).
+Compare a change with `-- --save-baseline before`, then `-- --baseline before`;
+numbers vary by ±10-50% when the machine is busy, so repeat surprising ones.
 
 | Benchmark | Time |
 |---|---|
-| `grid_step/426x266` (35% random soup) | 2.77 ms |
-| `grid_step/1024x1024` | 25.9 ms |
-| `sim_step/4_colonies` (incl. population, stability, history) | 0.62 ms |
+| `grid_step/426x266` (35% random soup) | 1.51 ms |
+| `grid_step/sim_board` (the viewer's real, mostly empty board) | 106 µs |
+| `grid_step/1024x1024` | 16.1 ms |
+| `sim_step/4_colonies` (incl. population, stability, history) | 132 µs |
 | `sim_top_up` | 39 µs |
 | `memory_write` | 76 µs |
 | `memory_search/1k_memories` | 291 µs |
 | `record_session_event` | 38 µs |
 | `session_history/10k` | 3.36 ms |
-| `paint/plain`, `paint/age_colors` | 84 µs |
+| `paint/plain`, `paint/age_colors` | 35-41 µs |
 | `paint_graph/8x500` | 15 µs |
-| `search/type_query_10k` (7 keystrokes) | 2.42 ms |
+| `search/type_query_10k` (7 keystrokes) | 0.70 ms |
 | `context/first_read_4mb` | 2.84 ms |
 | `context/follow_one_line` | 12 µs |
 
