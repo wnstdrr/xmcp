@@ -149,6 +149,8 @@ moved. Run it again after moving or reinstalling `xmcp` somewhere else.
 | `+` / `-` | double / halve speed (1–60 Hz, default 10) |
 | `q` / `Esc` | quit |
 | `l` | show / hide the conversation log |
+| `PgUp` / `PgDn` / `End` | scroll the log back / forward / to live |
+| `/` or `ctrl-r` | search the log history |
 | drag (left mouse) | pan |
 | scroll | zoom toward the cursor |
 
@@ -157,7 +159,15 @@ resizing the window only changes how much you see.
 
 The bottom-left log shows each session's conversation as it happens, colored
 like its colony: `>` your prompt, `-` a tool call, `<` Claude's reply. It starts
-empty and fills with new activity.
+empty and fills with new activity. Over the log, the wheel scrolls it instead of
+zooming; while scrolled back, new lines don't move the view.
+
+Search (`/` or `ctrl-r`) covers the last 10,000 recorded events, not just this
+window's log. Type to filter, dmenu-style: every space-separated word must
+appear, any order, ignoring case. The newest match is selected; `ctrl-r` / `↑`
+/ wheel up go older, `↓` / wheel down newer. `Enter` closes and centers on that
+session if it's still live; `Esc` returns to the live log. While searching,
+keys type into the query rather than acting as shortcuts.
 
 ### Legend
 

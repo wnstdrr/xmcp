@@ -172,6 +172,19 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The newest `limit` events, oldest first, each with its session's project.
+    pub fn session_history(&self, limit: u32) -> Result<Vec<(SessionEvent, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM (
+               SELECT e.id, e.ts, e.session_id, e.kind, e.text, e.created, s.project
+               FROM session_events e JOIN sessions s ON s.id = e.session_id
+               ORDER BY e.id DESC LIMIT ?1)
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map([limit], |r| Ok((event_from_row(r)?, r.get(6)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn max_session_event_id(&self) -> Result<i64> {
         Ok(self
             .conn
@@ -269,6 +282,32 @@ mod tests {
         moved.project = "/elsewhere".into();
         s.record_session_event(&moved).unwrap();
         assert_eq!(s.session("s-1").unwrap().unwrap().project, "/r/proj");
+    }
+
+    #[test]
+    fn history_is_newest_events_oldest_first_with_project() {
+        let (_d, mut s) = temp_store();
+        s.record_session_event(&up(SessionKind::Prompt, Some("one")))
+            .unwrap();
+        let mut b = up(SessionKind::Tool, Some("two"));
+        b.session_id = "s-2".into();
+        b.project = "/r/other".into();
+        s.record_session_event(&b).unwrap();
+        s.record_session_event(&up(SessionKind::Stop, Some("three")))
+            .unwrap();
+        let got: Vec<_> = s
+            .session_history(2)
+            .unwrap()
+            .into_iter()
+            .map(|(e, p)| (e.text.unwrap(), p))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("two".to_string(), "/r/other".to_string()),
+                ("three".to_string(), "/r/proj".to_string()),
+            ]
+        );
     }
 
     #[test]
