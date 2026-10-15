@@ -147,6 +147,11 @@ moved. Run it again after moving or reinstalling `xmcp` somewhere else.
 | `space` | pause / resume |
 | `+` / `-` | double / halve speed (1–60 Hz, default 10) |
 | `q` / `Esc` | quit |
+| drag (left mouse) | pan |
+| scroll | zoom toward the cursor |
+
+The world is fixed at twice the startup window and starts zoomed to fit;
+resizing the window only changes how much you see.
 
 ### Legend
 
