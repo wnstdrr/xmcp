@@ -6926,6 +6926,7 @@ dependencies = [
  "anyhow",
  "bevy",
  "clap",
+ "serde_json",
  "tempfile",
  "xmcp",
 ]
