@@ -172,6 +172,7 @@ keys type into the query rather than acting as shortcuts.
 ### Legend
 
 - **Colony**: each session's colored cells, on a diagonal around the center. Activity reseeds it.
+- **Card stats**: `gen` is generations since the session's colony appeared (frozen when it ends); `pop` is its live cells.
 - **Nucleus**: the white square in the center. It holds one 2×2 block per memory created while hooks were recording.
 - **Glider (agent color)**: a `memory_write` travelling to the nucleus.
 - **Glider (white)**: a read (`memory_get`, `memory_list`, `memory_search`) travelling back to the session.
