@@ -133,9 +133,10 @@ moved. Run it again after moving or reinstalling `xmcp` somewhere else.
   started before the hooks were installed). Activity reseeds a session's
   colony; idle colonies decay. Ended sessions dim, then disappear after a minute.
 - xmcp memory writes/reads still fly as gliders to and from the center.
-- `xmcp hook` prints nothing and never fails a session. Prompts are stored in
-  plain text in `~/.xmcp/global.db`; set `XMCP_HOOK_PROMPTS=0` to store
-  `(prompt hidden)` instead.
+- `xmcp hook` prints nothing and never fails a session. Prompts and Claude's
+  final reply each turn (first line, truncated) are stored in plain text in
+  `~/.xmcp/global.db`; set `XMCP_HOOK_PROMPTS=0` to store `(prompt hidden)` /
+  `(reply hidden)` instead.
 - `xmcp hooks uninstall` removes only xmcp's entries.
 - `XMCP_GLOBAL_DB=/path/global.db` uses a different file (hooks and viewer).
 - `XMCP_GLOBAL=0` turns hook recording off and stops the viewer.
@@ -147,11 +148,16 @@ moved. Run it again after moving or reinstalling `xmcp` somewhere else.
 | `space` | pause / resume |
 | `+` / `-` | double / halve speed (1–60 Hz, default 10) |
 | `q` / `Esc` | quit |
+| `l` | show / hide the conversation log |
 | drag (left mouse) | pan |
 | scroll | zoom toward the cursor |
 
 The world is fixed at twice the startup window and starts zoomed to fit;
 resizing the window only changes how much you see.
+
+The bottom-left log shows each session's conversation as it happens, colored
+like its colony: `>` your prompt, `-` a tool call, `<` Claude's reply. It starts
+empty and fills with new activity.
 
 ### Legend
 

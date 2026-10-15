@@ -9,9 +9,10 @@ use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
-/// Set to `0` to store `(prompt hidden)` instead of prompt text.
+/// Set to `0` to store `(prompt hidden)` / `(reply hidden)` instead of text.
 pub const PROMPTS_ENV: &str = "XMCP_HOOK_PROMPTS";
 const TASK_MAX: usize = 120;
+const REPLY_MAX: usize = 200;
 const ACTION_MAX: usize = 60;
 /// The whole hook gives up after this long.
 const BUDGET: Duration = Duration::from_secs(2);
@@ -73,6 +74,8 @@ struct HookInput {
     #[serde(default)]
     cwd: String,
     prompt: Option<String>,
+    /// Claude's final message for the turn (`Stop`).
+    last_assistant_message: Option<String>,
     tool_name: Option<String>,
     tool_input: Option<Value>,
 }
@@ -82,6 +85,14 @@ pub fn task_summary(prompt: &str, hide: bool) -> String {
         "(prompt hidden)".into()
     } else {
         truncate(prompt, TASK_MAX)
+    }
+}
+
+pub fn reply_summary(reply: &str, hide: bool) -> String {
+    if hide {
+        "(reply hidden)".into()
+    } else {
+        truncate(reply, REPLY_MAX)
     }
 }
 
@@ -161,6 +172,11 @@ pub fn parse(json: &str, hide_prompts: bool) -> Vec<SessionUpdate> {
                 _ => {}
             }
             out
+        }
+        SessionKind::Stop => {
+            let reply = h.last_assistant_message.as_deref();
+            let reply = reply.map(|r| reply_summary(r, hide_prompts));
+            vec![up(SessionKind::Stop, reply, None)]
         }
         kind => vec![up(kind, None, None)],
     }
@@ -351,6 +367,32 @@ mod tests {
     fn hidden_prompts() {
         let p = parse(&fixture("UserPromptSubmit"), true);
         assert_eq!(p[0].text.as_deref(), Some("(prompt hidden)"));
+    }
+
+    #[test]
+    fn stop_records_claudes_reply() {
+        let s = parse(&fixture("Stop"), false);
+        assert_eq!(s[0].text.as_deref(), Some("Done."));
+        let long = json!({"hook_event_name":"Stop","session_id":"s","cwd":"/r",
+            "last_assistant_message": format!("\n{}\nmore", "y".repeat(500))});
+        let t = parse(&long.to_string(), false)[0].text.clone().unwrap();
+        assert_eq!(t.chars().count(), REPLY_MAX);
+        assert!(t.ends_with("..."));
+    }
+
+    #[test]
+    fn hidden_prompts_hide_replies_too() {
+        let s = parse(&fixture("Stop"), true);
+        assert_eq!(s[0].text.as_deref(), Some("(reply hidden)"));
+    }
+
+    #[test]
+    fn stop_without_reply_and_notification_have_no_text() {
+        let j = r#"{"hook_event_name":"Notification","session_id":"s","cwd":"/r","message":"needs permission"}"#;
+        assert_eq!(parse(j, false)[0].text, None);
+        let j = r#"{"hook_event_name":"Stop","session_id":"s","cwd":"/r"}"#;
+        assert_eq!(parse(j, false)[0].text, None);
+        assert_eq!(parse(j, true)[0].text, None);
     }
 
     #[test]
