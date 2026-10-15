@@ -39,7 +39,11 @@ name = "hook_cli"
 required-features = ["mcp"]
 
 [dev-dependencies]
+criterion = "0.8"
 rmcp = { version = "3.5.1", features = ["client", "transport-child-process"] }
 tempfile = "3"
 tokio = { version = "1", features = ["process"] }
 
+[[bench]]
+name = "store"
+harness = false

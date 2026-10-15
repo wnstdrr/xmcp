@@ -218,6 +218,33 @@ world**. While the window has focus, the viewer's keys and pan/zoom are off.
 Bad input (unknown kind, unknown id, blank query) returns a tool error with a
 message. It does not break the session.
 
+## Benchmarks
+
+[criterion](https://docs.rs/criterion) benchmarks for the hot paths:
+
+```bash
+cargo bench -p xmcp --bench life --bench store   # Life + SQLite store
+cargo bench -p xmcp-view --bench view            # viewer (builds Bevy in release once)
+```
+
+Baseline (Apple M5 Pro, 2026-10-15; default 1280x800 world = 426x266 cells):
+
+| Benchmark | Time |
+|---|---|
+| `grid_step/426x266` (35% random soup) | 2.77 ms |
+| `grid_step/1024x1024` | 25.9 ms |
+| `sim_step/4_colonies` (incl. population, stability, history) | 0.62 ms |
+| `sim_top_up` | 39 µs |
+| `memory_write` | 76 µs |
+| `memory_search/1k_memories` | 291 µs |
+| `record_session_event` | 38 µs |
+| `session_history/10k` | 3.36 ms |
+| `paint/plain`, `paint/age_colors` | 84 µs |
+| `paint_graph/8x500` | 15 µs |
+| `search/type_query_10k` (7 keystrokes) | 2.42 ms |
+| `context/first_read_4mb` | 2.84 ms |
+| `context/follow_one_line` | 12 µs |
+
 ## Tips
 
 - Add `.xmcp/` to `.gitignore`. The DB is local state.
