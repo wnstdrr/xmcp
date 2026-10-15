@@ -150,6 +150,8 @@ moved. Run it again after moving or reinstalling `xmcp` somewhere else.
 | `n` | step one generation while paused (hold to keep stepping) |
 | `a` | colour cells by age (newborn lighter, long-lived darker) |
 | `g` | show / hide the population graph |
+| `,` | open / close the settings window |
+| `#` | show / hide cell grid lines (when zoomed in) |
 | `q` / `Esc` | quit |
 | `l` | show / hide the conversation log |
 | `PgUp` / `PgDn` / `End` | scroll the log back / forward / to live |
@@ -171,6 +173,17 @@ appear, any order, ignoring case. The newest match is selected; `ctrl-r` / `↑`
 / wheel up go older, `↓` / wheel down newer. `Enter` closes and centers on that
 session if it's still live; `Esc` returns to the live log. While searching,
 keys type into the query rather than acting as shortcuts.
+
+### Settings
+
+`,` opens the settings window. Its tabs cover the Life rule (`B3/S23` notation,
+with presets such as HighLife and Day & Night), edges (absorbing, wrap-around or
+hard), the tie rule, seeding and growth, zoom, speed, polling, log, graph and
+card sizes, age shading, grid lines and every colour. Changes apply live and are
+saved to `~/.xmcp/view.toml` (`$XMCP_VIEW_CONFIG` overrides) half a second after
+the last edit; **Reset to defaults** restores the original behaviour. World
+scale and cell size resize the board, so they take effect with **Rebuild
+world**. While the window has focus, the viewer's keys and pan/zoom are off.
 
 ### Legend
 
