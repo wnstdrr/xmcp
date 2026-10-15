@@ -175,6 +175,7 @@ keys type into the query rather than acting as shortcuts.
 ### Legend
 
 - **Colony**: each session's colored cells, on a diagonal around the center. Activity reseeds it.
+- **Growth**: while a session works on a prompt (until Claude stops), its colony is topped up toward a target that rises 4 cells per second plus 12 per tool call (capped at 800), so busy sessions grow and idle ones settle or shrink.
 - **Card stats**: `gen` is generations since the session's colony appeared (frozen when it ends); `pop` is its live cells. A suffix appears once the colony settles: `still` (unchanging), `pN` (oscillates with period N in place), `ship pN` (repeats every N generations while moving). A colony's in-flight gliders count as part of it, so it reads as settled only once they land.
 - **Ties**: a newborn whose three parents are all different colours takes the colour with the fewest live cells (the underdog).
 - **Nucleus**: the white square in the center. It holds one 2×2 block per memory created while hooks were recording.
