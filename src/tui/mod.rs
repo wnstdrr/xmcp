@@ -3,8 +3,10 @@
 
 pub mod context;
 pub mod data;
+pub mod state;
 pub mod term;
 pub mod text;
+pub mod view;
 
 use std::path::PathBuf;
 use std::time::Duration;
