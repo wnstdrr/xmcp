@@ -106,6 +106,12 @@ pub(crate) fn next_status(
     kind: SessionKind,
     spawned: bool,
 ) -> AgentStatus {
+    // A finished agent stays finished until it gets a new prompt.
+    if let Some(s @ (AgentStatus::Done | AgentStatus::Failed)) = current
+        && !matches!(kind, SessionKind::Prompt | SessionKind::End)
+    {
+        return s;
+    }
     let between_turns = if spawned {
         AgentStatus::Idle
     } else {
@@ -169,7 +175,14 @@ pub(crate) fn record(conn: &rusqlite::Connection, u: &SessionUpdate) -> Result<(
                      ended_at = CASE WHEN ?6 THEN COALESCE(ended_at, {NOW}) END
                      WHERE session_id = ?1"
                 ),
-                params![u.session_id, status, u.claude_pid, task, keep_reason, ended],
+                params![
+                    u.session_id,
+                    status,
+                    u.claude_pid,
+                    task,
+                    keep_reason,
+                    !status.is_live()
+                ],
             )?;
         }
     }
@@ -567,6 +580,12 @@ mod tests {
         assert_eq!(next_status(Some(S::Working), K::Stop, true), S::Idle);
         assert_eq!(next_status(Some(S::Working), K::Stop, false), S::Waiting);
         assert_eq!(next_status(Some(S::Working), K::End, false), S::Ended);
+        // finished agents stay finished until a new prompt
+        assert_eq!(next_status(Some(S::Done), K::Stop, true), S::Done);
+        assert_eq!(next_status(Some(S::Done), K::Tool, false), S::Done);
+        assert_eq!(next_status(Some(S::Failed), K::Stop, false), S::Failed);
+        assert_eq!(next_status(Some(S::Done), K::Prompt, false), S::Working);
+        assert_eq!(next_status(Some(S::Done), K::End, false), S::Ended);
     }
 
     #[test]

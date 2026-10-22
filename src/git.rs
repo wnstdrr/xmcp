@@ -54,49 +54,115 @@ pub fn commit_message(
     })
 }
 
-/// Whether a shell command runs `git push`, however git's global options or
-/// the surrounding command line are written.
+/// Whether a shell command runs `git push`, however git's global options,
+/// wrappers (`timeout`, `sudo`, `bash -c`, …) or the command line around it
+/// are written. Aimed at accidental pushes, not at a determined bypass.
 pub fn is_push(command: &str) -> bool {
-    command
-        .replace("&&", "\n")
-        .replace("||", "\n")
-        .split(['\n', ';', '|', '&'])
-        .any(segment_is_push)
+    segments(command).iter().any(|w| words_are_push(w))
 }
 
-fn segment_is_push(segment: &str) -> bool {
-    let mut words = segment.split_whitespace().peekable();
-    // `VAR=x git …`, `env VAR=x git …`
-    while let Some(w) = words.peek() {
-        if *w == "env" || (w.contains('=') && !w.starts_with('-')) {
-            words.next();
+/// Commands split on `;`, `|`, `&` and newlines, each into words, honoring
+/// quotes (removed from the words).
+fn segments(command: &str) -> Vec<Vec<String>> {
+    let (mut segs, mut words, mut word) = (vec![], vec![], String::new());
+    let (mut in_word, mut quote) = (false, None);
+    for c in command.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => word.push(c),
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    in_word = true;
+                }
+                ';' | '|' | '&' | '\n' => {
+                    if in_word {
+                        words.push(std::mem::take(&mut word));
+                        in_word = false;
+                    }
+                    if !words.is_empty() {
+                        segs.push(std::mem::take(&mut words));
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if in_word {
+                        words.push(std::mem::take(&mut word));
+                        in_word = false;
+                    }
+                }
+                c => {
+                    word.push(c);
+                    in_word = true;
+                }
+            },
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    if !words.is_empty() {
+        segs.push(words);
+    }
+    segs
+}
+
+const WRAPPERS: [&str; 8] = [
+    "env", "sudo", "command", "nohup", "time", "exec", "nice", "timeout",
+];
+const SHELLS: [&str; 4] = ["sh", "bash", "zsh", "dash"];
+/// git global options whose value may be the next word.
+const GIT_VALUE_OPTS: [&str; 5] = ["-C", "-c", "--git-dir", "--work-tree", "--namespace"];
+
+fn words_are_push(words: &[String]) -> bool {
+    let mut it = words.iter().map(String::as_str).peekable();
+    // `VAR=x`, wrappers and their options, `timeout`'s duration
+    while let Some(&w) = it.peek() {
+        if WRAPPERS.contains(&w) {
+            it.next();
+            while it.peek().is_some_and(|o| o.starts_with('-')) {
+                it.next();
+            }
+            if w == "timeout" {
+                it.next();
+            }
+        } else if w.contains('=') && !w.starts_with('-') {
+            it.next();
         } else {
             break;
         }
     }
-    let Some(cmd) = words.next() else {
+    let Some(cmd) = it.next() else {
         return false;
     };
-    if cmd != "git" && !cmd.ends_with("/git") {
+    let base = cmd.rsplit('/').next().unwrap_or(cmd);
+    if SHELLS.contains(&base) {
+        while let Some(w) = it.next() {
+            if w == "-c" {
+                return it.next().is_some_and(is_push);
+            }
+        }
         return false;
     }
-    while let Some(w) = words.next() {
-        match w {
-            "-C" | "-c" => {
-                words.next();
-            }
-            _ if w.starts_with('-') => {}
-            sub => return sub == "push",
+    if base != "git" {
+        return false;
+    }
+    while let Some(w) = it.next() {
+        if GIT_VALUE_OPTS.contains(&w) {
+            it.next();
+        } else if !w.starts_with('-') {
+            return w == "push";
         }
     }
     false
 }
 
 fn git(root: &Path, args: &[&str]) -> io::Result<String> {
+    // Paths are file names, never patterns: `app/[id]/page.tsx` must not match `app/i/…`.
     let out = Command::new("git")
         .arg("-C")
         .arg(root)
         .args(args)
+        .env("GIT_LITERAL_PATHSPECS", "1")
         .output()?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -153,10 +219,13 @@ pub fn commit_paths(root: &Path, paths: &[String], message: &str) -> io::Result<
         }
         listed.insert(e[3..].to_string());
     }
+    // Status lists paths from the repo top; `root` may be a subdirectory.
+    let prefix = git(root, &["rev-parse", "--show-prefix"])?;
+    let prefix = prefix.trim();
     let changed: Vec<&str> = paths
         .iter()
         .map(String::as_str)
-        .filter(|p| listed.contains(*p))
+        .filter(|p| listed.contains(&format!("{prefix}{p}")))
         .collect();
     if changed.is_empty() {
         return Ok(None);
@@ -174,7 +243,13 @@ pub fn commit_paths(root: &Path, paths: &[String], message: &str) -> io::Result<
     }
     commit.push("--");
     commit.extend(&changed);
-    git(root, &commit)?;
+    if let Err(e) = git(root, &commit) {
+        // Leave the index as it was, so the user's next commit doesn't take these.
+        let mut reset = vec!["reset", "-q", "--"];
+        reset.extend(&changed);
+        let _ = git(root, &reset);
+        return Err(e);
+    }
     let sha = git(root, &["rev-parse", "--short", "HEAD"])?;
     Ok(Some(sha.trim().to_string()))
 }
@@ -262,6 +337,15 @@ mod tests {
             "git -c a=b push --force",
             "FOO=1 git push",
             "make; git  push",
+            "timeout 60 git push",
+            "nohup git push &",
+            "sudo git push",
+            "command git push",
+            "time git push",
+            "bash -c \"git push\"",
+            "sh -c 'cd x && git push origin'",
+            "git --git-dir .git push",
+            "git -C \"dir with space\" push",
         ] {
             assert!(is_push(yes), "{yes}");
         }
@@ -271,6 +355,8 @@ mod tests {
             "git status",
             "gitpush",
             "grep push file",
+            "git commit -m \"wip; git push later\"",
+            "bash -c 'git status'",
         ] {
             assert!(!is_push(no), "{no}");
         }
@@ -296,6 +382,57 @@ mod tests {
             None
         ); // nothing changed
         assert!(current_branch(r.path()).is_some());
+    }
+
+    #[test]
+    fn commit_paths_takes_names_literally() {
+        let r = repo();
+        std::fs::create_dir_all(r.path().join("app/i")).unwrap();
+        std::fs::create_dir_all(r.path().join("app/[id]")).unwrap();
+        std::fs::write(r.path().join("app/i/page.tsx"), "v1").unwrap();
+        git(&r, &["add", "app/i/page.tsx"]);
+        git(&r, &["commit", "-q", "-m", "user file"]);
+        std::fs::write(r.path().join("app/i/page.tsx"), "user edit").unwrap();
+        std::fs::write(r.path().join("app/[id]/page.tsx"), "agent").unwrap();
+        let sha = commit_paths(r.path(), &["app/[id]/page.tsx".into()], "Route")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            git_out(&r, &["show", "--name-only", "--format=", &sha]).trim(),
+            "app/[id]/page.tsx"
+        );
+        assert!(git_out(&r, &["status", "--porcelain"]).contains(" M app/i/page.tsx"));
+    }
+
+    #[test]
+    fn commit_paths_from_a_subdirectory_root() {
+        let r = repo();
+        let sub = r.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("mine.rs"), "x").unwrap();
+        let sha = commit_paths(&sub, &["mine.rs".into()], "Sub").unwrap();
+        let sha = sha.expect("committed");
+        assert_eq!(
+            git_out(&r, &["show", "--name-only", "--format=", &sha]).trim(),
+            "sub/mine.rs"
+        );
+    }
+
+    #[test]
+    fn rejected_commit_leaves_nothing_staged() {
+        let r = repo();
+        let hook = r.path().join(".git/hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(r.path().join("mine.rs"), "x").unwrap();
+        std::fs::write(r.path().join("README"), "changed").unwrap();
+        assert!(commit_paths(r.path(), &["mine.rs".into(), "README".into()], "T").is_err());
+        let st = git_out(&r, &["status", "--porcelain"]);
+        assert!(
+            st.contains("?? mine.rs") && st.contains(" M README"),
+            "{st}"
+        );
     }
 
     #[test]

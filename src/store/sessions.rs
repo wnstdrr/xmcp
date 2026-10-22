@@ -251,6 +251,21 @@ mod tests {
     }
 
     #[test]
+    fn done_survives_the_end_of_the_turn() {
+        let (_d, mut s) = temp_store();
+        s.record_session_event(&up(SessionKind::Prompt, Some("a")))
+            .unwrap();
+        s.crew_set_status("s-1", AgentStatus::Done, None).unwrap();
+        s.record_session_event(&up(SessionKind::Tool, Some("x")))
+            .unwrap();
+        s.record_session_event(&up(SessionKind::Stop, None))
+            .unwrap();
+        let m = s.crew_get("s-1").unwrap().unwrap();
+        assert_eq!(m.status, AgentStatus::Done);
+        assert!(m.ended_at.is_some());
+    }
+
+    #[test]
     fn ended_session_revives_with_same_handle() {
         let (_d, mut s) = temp_store();
         s.record_session_event(&up(SessionKind::Prompt, Some("a")))
