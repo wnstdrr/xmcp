@@ -69,6 +69,18 @@ pub struct LockReleaseArgs {
 pub struct NoArgs {}
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct FinishArgs {
+    /// What you did, for the agent that started you
+    pub summary: String,
+    /// Commit title; the ticket key (e.g. PREF-322) is prefixed for you
+    pub commit_title: String,
+    /// Up to 3 short lines; no Co-Authored-By or other trailers
+    pub commit_body: Option<String>,
+    /// Leave a handoff note for this agent handle
+    pub handoff_to: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct AgentStatusArgs {
     /// blocked, waiting or working
     pub status: AgentStatus,
@@ -415,6 +427,103 @@ impl XmcpServer {
                 .global()?
                 .lock_release(&me.project, &me.session_id, paths.as_deref())?;
             Ok(serde_json::json!({ "released": n }))
+        });
+        to_result(r)
+    }
+
+    /// The ticket key for `me`'s commits: its own, its parent's, or the branch's.
+    fn ticket_for(&self, me: &CrewMember, pattern: &str) -> Result<Option<String>, StoreError> {
+        if me.ticket.is_some() {
+            return Ok(me.ticket.clone());
+        }
+        if let Some(parent) = &me.parent
+            && let Some(t) = self.global()?.crew_get(parent)?.and_then(|p| p.ticket)
+        {
+            return Ok(Some(t));
+        }
+        Ok(crate::git::current_branch(Path::new(&me.project))
+            .and_then(|b| crate::git::ticket_from_branch(&b, pattern)))
+    }
+
+    #[tool(
+        description = "Finish your task: commits the files you locked (locally, never pushed) as \"<TICKET> <title>\", releases your locks, reports your summary to the agent that started you, and marks you done.",
+        input_schema = schema::<FinishArgs>()
+    )]
+    async fn agent_finish(
+        &self,
+        meta: RequestMetaObject,
+        peer: Peer<RoleServer>,
+        args: JsonObject,
+    ) -> Result<CallToolResult, McpError> {
+        let agent = self.agent_for(&meta, &peer);
+        let r = parse::<FinishArgs>(args).and_then(|a| {
+            let me = self.me()?;
+            if !me.status.is_live() {
+                return Err(StoreError::Invalid("you have already finished".into()));
+            }
+            // Check the handoff recipient before anything is committed or released.
+            if let Some(to) = &a.handoff_to
+                && self.global()?.crew_by_handle(to)?.is_none()
+            {
+                return Err(StoreError::UnknownAgent(to.trim_start_matches('@').into()));
+            }
+            let cfg = crate::config::load_default();
+            let paths: Vec<String> = self
+                .global()?
+                .lock_list(&me.project)?
+                .into_iter()
+                .filter(|l| l.holder == me.session_id)
+                .map(|l| l.path)
+                .collect();
+            let ticket = self.ticket_for(&me, &cfg.commits.ticket_pattern)?;
+            let message = crate::git::commit_message(
+                ticket.as_deref(),
+                &a.commit_title,
+                a.commit_body.as_deref(),
+                cfg.commits.subject_max,
+            )
+            .map_err(StoreError::Invalid)?;
+            let commit = crate::git::commit_paths(Path::new(&me.project), &paths, &message)
+                .map_err(|e| StoreError::Invalid(format!("git commit failed: {e}")))?;
+            let released = self
+                .global()?
+                .lock_release(&me.project, &me.session_id, None)?;
+            let mut notified = None;
+            if let Some(parent) = &me.parent {
+                let mut g = self.global()?;
+                if let Some(p) = g.crew_get(parent)? {
+                    let suffix = commit
+                        .as_ref()
+                        .map(|c| format!(" (commit {c})"))
+                        .unwrap_or_default();
+                    let body = format!("@{} finished: {}{suffix}", me.handle, a.summary);
+                    g.msg_send(&me.project, Some(&me.session_id), Some(&p.handle), &body)?;
+                    notified = Some(p.handle);
+                }
+            }
+            let handoff = match &a.handoff_to {
+                Some(to) => {
+                    let subject = message.lines().next().unwrap_or_default().to_string();
+                    let w = WriteMemory {
+                        kind: crate::store::MemoryKind::Handoff,
+                        title: subject,
+                        body: a.summary.clone(),
+                        to: Some(to.clone()),
+                        ..Default::default()
+                    };
+                    Some(self.write_memory(agent, &w)?)
+                }
+                None => None,
+            };
+            self.global()?
+                .crew_set_status(&me.session_id, AgentStatus::Done, None)?;
+            Ok(serde_json::json!({
+                "commit": commit,
+                "message": message,
+                "released": released,
+                "notified": notified,
+                "handoff": handoff,
+            }))
         });
         to_result(r)
     }

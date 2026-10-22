@@ -109,6 +109,7 @@ async fn tools_roundtrip_and_log_events() {
         "lock_acquire",
         "lock_release",
         "lock_list",
+        "agent_finish",
     ] {
         assert!(names.contains(&n.to_string()), "missing {n}");
     }
@@ -791,4 +792,157 @@ async fn lock_tools_roundtrip_and_conflict() {
             .is_error,
         Some(true)
     );
+}
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let o = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8(o.stdout).unwrap()
+}
+
+/// A repo on branch feat/PREF-9-x with one commit.
+fn git_repo(dir: &Path) {
+    git_in(dir, &["init", "-q"]);
+    git_in(dir, &["config", "user.name", "T"]);
+    git_in(dir, &["config", "user.email", "t@example.com"]);
+    git_in(dir, &["config", "commit.gpgsign", "false"]);
+    git_in(dir, &["checkout", "-q", "-b", "feat/PREF-9-x"]);
+    std::fs::write(dir.join("README"), "x").unwrap();
+    git_in(dir, &["add", "README"]);
+    git_in(dir, &["commit", "-q", "-m", "init"]);
+}
+
+#[tokio::test]
+async fn finish_commits_locked_files_and_reports_to_parent() {
+    let (_d, proj, g) = proj_dir();
+    git_repo(&proj);
+    let key = std::fs::canonicalize(&proj)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    {
+        let mut s = Store::open_path(&g).unwrap();
+        s.crew_ensure("parent11", &key, None).unwrap();
+        s.crew_ensure("child111", &key, None).unwrap();
+        s.crew_mark_spawned("child111", Some("parent11"), None)
+            .unwrap();
+    }
+    let c = connect_env(
+        &proj,
+        &g,
+        "c",
+        &[("CLAUDE_CODE_SESSION_ID", Some("child111"))],
+    )
+    .await;
+    std::fs::write(proj.join("mine.rs"), "x").unwrap();
+    std::fs::write(proj.join("other.rs"), "y").unwrap();
+    json_of(&call(&c, "lock_acquire", json!({"paths": ["mine.rs"]})).await);
+    let f = json_of(
+        &call(
+            &c,
+            "agent_finish",
+            json!({"summary": "added mine", "commit_title": "Add mine"}),
+        )
+        .await,
+    );
+    assert_eq!(
+        (
+            f["message"].as_str(),
+            f["released"].as_i64(),
+            f["notified"].as_str()
+        ),
+        (Some("PREF-9 Add mine"), Some(1), Some("parent"))
+    );
+    let files = git_in(&proj, &["show", "--name-only", "--format=", "HEAD"]);
+    assert_eq!(files.trim(), "mine.rs");
+    let s = Store::open_path(&g).unwrap();
+    assert_eq!(
+        s.crew_get("child111").unwrap().unwrap().status,
+        AgentStatus::Done
+    );
+    let inbox = s.msg_unread("parent11", 10).unwrap();
+    assert!(
+        inbox[0]
+            .body
+            .starts_with("@child1 finished: added mine (commit "),
+        "{}",
+        inbox[0].body
+    );
+    assert!(s.lock_list(&key).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn finish_failure_keeps_locks_and_status() {
+    let (_d, proj, g) = proj_dir(); // not a git repo
+    let c = connect_env(
+        &proj,
+        &g,
+        "c",
+        &[("CLAUDE_CODE_SESSION_ID", Some("aaaaaa11"))],
+    )
+    .await;
+    std::fs::write(proj.join("a.rs"), "x").unwrap();
+    json_of(&call(&c, "lock_acquire", json!({"paths": ["a.rs"]})).await);
+    let r = call(
+        &c,
+        "agent_finish",
+        json!({"summary": "s", "commit_title": "T"}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).starts_with("git commit failed"), "{}", text(&r));
+    let l = json_of(&call(&c, "lock_list", json!({})).await);
+    assert_eq!(l.as_array().unwrap().len(), 1);
+    assert_eq!(
+        json_of(&call(&c, "agent_list", json!({})).await)["agents"][0]["status"],
+        "working"
+    );
+    let bad = call(
+        &c,
+        "agent_finish",
+        json!({"summary": "s", "commit_title": "T", "commit_body": "Co-Authored-By: x"}),
+    )
+    .await;
+    assert!(text(&bad).contains("no trailers"), "{}", text(&bad));
+    let bad = call(
+        &c,
+        "agent_finish",
+        json!({"summary": "s", "commit_title": "T", "handoff_to": "@nobody"}),
+    )
+    .await;
+    assert!(text(&bad).contains("nobody"), "{}", text(&bad));
+}
+
+#[tokio::test]
+async fn finish_with_unknown_handoff_changes_nothing() {
+    let (_d, proj, g) = proj_dir();
+    git_repo(&proj);
+    let c = connect_env(
+        &proj,
+        &g,
+        "c",
+        &[("CLAUDE_CODE_SESSION_ID", Some("aaaaaa11"))],
+    )
+    .await;
+    std::fs::write(proj.join("a.rs"), "x").unwrap();
+    json_of(&call(&c, "lock_acquire", json!({"paths": ["a.rs"]})).await);
+    let r = call(
+        &c,
+        "agent_finish",
+        json!({"summary": "s", "commit_title": "T", "handoff_to": "@nobody"}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+    assert_eq!(git_in(&proj, &["log", "--format=%s"]).trim(), "init"); // no commit
+    let l = json_of(&call(&c, "lock_list", json!({})).await);
+    assert_eq!(l.as_array().unwrap().len(), 1);
 }

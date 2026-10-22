@@ -256,6 +256,7 @@ xmcp say -p ~/code/app freeze deploys        # every agent in another project
 | `lock_acquire` | `paths` (relative to the project, or absolute) | your locks; all or nothing, error names the holder (edits through Edit/Write lock automatically) |
 | `lock_release` | `paths?` (default all of yours) | `{"released": n}` |
 | `lock_list` | — | the project's locks and their holders |
+| `agent_finish` | `summary`, `commit_title`, `commit_body?`, `handoff_to?` | commits your locked files, releases your locks, reports to the agent that started you, marks you `done` |
 
 ### Agents
 
@@ -270,6 +271,14 @@ the hooks (`xmcp hooks install`) for live statuses.
 
 Private memories (`scope: private`) are visible only to their author while its
 session runs; after it ends, any agent in the project can read them.
+
+`agent_finish` commits only the files the agent locked, locally (never
+pushed), as `<TICKET> <title>`: subject at most 72 characters, up to three body
+lines, no `Co-Authored-By` or other trailers. The ticket is the agent's own,
+else its parent's, else the first `[A-Z]+-\d+` in the branch name
+(`commits.ticket_pattern`), else none. Other changes in the tree, staged or not,
+are left alone. If the commit fails, nothing is released and the agent can fix
+it and call `agent_finish` again.
 
 Bad input (unknown kind, unknown id, blank query) returns a tool error with a
 message. It does not break the session.
