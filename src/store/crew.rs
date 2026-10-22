@@ -131,6 +131,10 @@ pub(crate) fn record(conn: &rusqlite::Connection, u: &SessionUpdate) -> Result<(
         .then_some(u.text.as_deref())
         .flatten();
     let ended = u.kind == SessionKind::End;
+    if ended {
+        // A session's locks go with it.
+        conn.execute("DELETE FROM locks WHERE holder = ?1", [&u.session_id])?;
+    }
     match crew_get(conn, &u.session_id)? {
         None => {
             let handle = free_handle(conn, &u.session_id)?;
