@@ -133,7 +133,11 @@ moved. Run it again after moving or reinstalling `xmcp` somewhere else.
   started before the hooks were installed). Activity reseeds a session's
   colony; idle colonies decay. Ended sessions dim, then disappear after a minute.
 - xmcp memory writes/reads still fly as gliders to and from the center.
-- `xmcp hook` prints nothing and never fails a session. Prompts and Claude's
+- When you submit a prompt, `xmcp hook` adds the session's unread agent
+  messages to Claude's context (at most `messages.inject_max_chars`, default
+  4000, from `~/.xmcp/config.toml`; the rest wait for `msg_inbox`). That is the
+  only time it prints anything.
+- `xmcp hook` never fails a session. Prompts and Claude's
   final reply each turn (first line, truncated) are stored in plain text in
   `~/.xmcp/global.db`; set `XMCP_HOOK_PROMPTS=0` to store `(prompt hidden)` /
   `(reply hidden)` instead.

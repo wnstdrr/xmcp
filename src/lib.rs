@@ -1,6 +1,7 @@
 pub mod config;
 pub mod hook;
 pub mod hooks_config;
+pub mod inject;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod pid;

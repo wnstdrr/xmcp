@@ -16,6 +16,7 @@ fn hook(global: &Path, input: &str, extra_env: &[(&str, &str)]) -> (i32, String)
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_xmcp"));
     cmd.arg("hook")
         .env("XMCP_GLOBAL_DB", global)
+        .env("XMCP_CONFIG", global.with_file_name("no-config.toml"))
         .env_remove("XMCP_GLOBAL")
         .env_remove("XMCP_PROJECT")
         .env_remove("CLAUDE_PID");
@@ -185,4 +186,57 @@ fn hooks_install_and_uninstall_round_trip() {
         back,
         serde_json::from_str::<serde_json::Value>(original).unwrap()
     );
+}
+
+#[test]
+fn hook_delivers_unread_once_on_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = dir.path().join("global.db");
+    // s-1 exists (cwd /r/proj); another agent broadcasts to its project
+    assert_eq!(hook(&g, &fixture("SessionStart"), &[]).1, "");
+    {
+        let mut s = Store::open_path(&g).unwrap();
+        let key = s.crew_get("s-1").unwrap().unwrap().project;
+        s.crew_ensure("other111", &key, None).unwrap();
+        s.msg_send(&key, Some("other111"), None, "deploy is frozen")
+            .unwrap();
+    }
+    // tool calls don't deliver
+    assert_eq!(hook(&g, &fixture("PreToolUse-Bash"), &[]).1, "");
+    let (code, out) = hook(&g, &fixture("UserPromptSubmit"), &[]);
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
+    assert!(
+        v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("@other1 → all: deploy is frozen"),
+        "{out}"
+    );
+    // delivered once
+    assert_eq!(hook(&g, &fixture("UserPromptSubmit"), &[]).1, "");
+}
+
+#[test]
+fn hook_honors_inject_budget_from_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = dir.path().join("global.db");
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(&cfg, "[messages]\ninject_max_chars = 60\n").unwrap();
+    hook(&g, &fixture("SessionStart"), &[]);
+    Store::open_path(&g)
+        .unwrap()
+        .msg_send("/r/proj", None, Some("s1"), &"y".repeat(500))
+        .unwrap();
+    let (_, out) = hook(
+        &g,
+        &fixture("UserPromptSubmit"),
+        &[("XMCP_CONFIG", cfg.to_str().unwrap())],
+    );
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let ctx = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(ctx.chars().count() <= 60, "{ctx}");
 }

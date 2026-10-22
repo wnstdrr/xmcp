@@ -1,5 +1,6 @@
 //! `xmcp hook`: turn Claude Code hook payloads into session updates in the global DB.
-//! Never writes stdout (hook stdout can reach Claude's context) and never fails.
+//! Never fails. Writes stdout (which reaches Claude's context) only on
+//! `UserPromptSubmit` with unread messages, as `additionalContext` JSON.
 
 use crate::store::{SessionKind, SessionUpdate, Store};
 use crate::text::truncate;
@@ -28,6 +29,8 @@ pub struct HookEvent {
     pub matcher: Option<&'static str>,
     /// What the event records.
     pub kind: SessionKind,
+    /// Delivers unread messages into Claude's context.
+    pub inject: bool,
 }
 
 /// Every event `xmcp hooks install` registers and `parse` understands.
@@ -36,32 +39,38 @@ pub const EVENTS: [HookEvent; 6] = [
         name: "SessionStart",
         matcher: None,
         kind: SessionKind::Start,
+        inject: false,
     },
     HookEvent {
         name: "UserPromptSubmit",
         matcher: None,
         kind: SessionKind::Prompt,
+        inject: true,
     },
     HookEvent {
         name: "PreToolUse",
         matcher: Some("*"),
         kind: SessionKind::Tool,
+        inject: false,
     },
     // Esc-interrupts and permission prompts: Claude is waiting for the user.
     HookEvent {
         name: "Notification",
         matcher: None,
         kind: SessionKind::Stop,
+        inject: false,
     },
     HookEvent {
         name: "Stop",
         matcher: None,
         kind: SessionKind::Stop,
+        inject: false,
     },
     HookEvent {
         name: "SessionEnd",
         matcher: None,
         kind: SessionKind::End,
+        inject: false,
     },
 ];
 
@@ -226,6 +235,29 @@ pub fn run() {
             eprintln!("xmcp hook: {e}");
         }
     }
+    let name = serde_json::from_str::<HookInput>(&input).map(|h| h.hook_event_name);
+    let inject = name.is_ok_and(|n| EVENTS.iter().any(|e| e.name == n && e.inject));
+    if inject && let Err(e) = deliver(&mut store, &updates[0].session_id) {
+        eprintln!("xmcp hook: delivering messages: {e}");
+    }
+}
+
+/// Print `session`'s unread messages as `UserPromptSubmit` context, then mark
+/// the ones shown as read. Prints nothing when there are none.
+fn deliver(store: &mut Store, session: &str) -> crate::store::Result<()> {
+    let config = crate::config::load_default();
+    let unread = store.msg_unread(session, 50)?;
+    let Some((text, ids)) = crate::inject::render(&unread, config.messages.inject_max_chars) else {
+        return Ok(());
+    };
+    let out = serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": text,
+        }
+    });
+    println!("{out}");
+    store.msg_mark_read(session, &ids)
 }
 
 #[cfg(test)]
