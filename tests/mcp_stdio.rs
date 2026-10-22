@@ -25,6 +25,13 @@ async fn connect_env(
     name: &str,
     env: &[(&str, Option<&str>)],
 ) -> Client {
+    // Skills go under the test dir, never ~/.xmcp/skills.
+    let cfg = global.with_extension("toml");
+    if !cfg.exists() {
+        let skills = global.parent().unwrap().join("skills");
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+        std::fs::write(&cfg, format!("[skills]\ndir = \"{}\"\n", skills.display())).unwrap();
+    }
     let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_xmcp")).configure(|c| {
         c.arg("serve")
             .arg("--project")
@@ -110,6 +117,10 @@ async fn tools_roundtrip_and_log_events() {
         "lock_release",
         "lock_list",
         "agent_finish",
+        "skill_list",
+        "skill_get",
+        "skill_write",
+        "skill_export",
     ] {
         assert!(names.contains(&n.to_string()), "missing {n}");
     }
@@ -945,4 +956,55 @@ async fn finish_with_unknown_handoff_changes_nothing() {
     assert_eq!(git_in(&proj, &["log", "--format=%s"]).trim(), "init"); // no commit
     let l = json_of(&call(&c, "lock_list", json!({})).await);
     assert_eq!(l.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn skills_roundtrip_with_approval() {
+    let (dir, proj, g) = proj_dir();
+    let a = connect_env(
+        &proj,
+        &g,
+        "a",
+        &[("CLAUDE_CODE_SESSION_ID", Some("aaaaaa11"))],
+    )
+    .await;
+    let l = json_of(&call(&a, "skill_list", json!({"query": "review"})).await);
+    assert_eq!(l[0]["name"], "code-review"); // starters installed lazily
+    let s = json_of(&call(&a, "skill_get", json!({"name": "code-review"})).await);
+    assert!(s["run"].as_str().unwrap().starts_with("bash '"), "{s}");
+    let w = json_of(
+        &call(
+            &a,
+            "skill_write",
+            json!({"name": "greet", "description": "say hi", "instructions": "run it", "script": "echo hi"}),
+        )
+        .await,
+    );
+    assert_eq!(
+        (w["status"].as_str(), w["approve"].as_str()),
+        (Some("draft"), Some("xmcp skills -a greet"))
+    );
+    assert_eq!(
+        call(&a, "skill_get", json!({"name": "greet"}))
+            .await
+            .is_error,
+        Some(true)
+    ); // draft not usable
+    xmcp::skills::approve(&dir.path().join("skills"), "greet").unwrap();
+    let s = json_of(&call(&a, "skill_get", json!({"name": "greet"})).await);
+    assert_eq!(s["description"], "say hi");
+    let e = json_of(&call(&a, "skill_export", json!({"name": "greet"})).await);
+    let out = e["exported_to"].as_str().unwrap();
+    assert!(std::path::Path::new(out).join("SKILL.md").exists());
+    assert!(out.ends_with(".claude/skills/greet"), "{out}");
+    assert_eq!(
+        call(
+            &a,
+            "skill_write",
+            json!({"name": "../x", "description": "d", "instructions": "i"})
+        )
+        .await
+        .is_error,
+        Some(true)
+    );
 }

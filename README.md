@@ -232,6 +232,35 @@ xmcp say standup in 5                        # every agent in this project
 xmcp say -p ~/code/app freeze deploys        # every agent in another project
 ```
 
+## Skills
+
+Skills are shared across projects: one directory each under `~/.xmcp/skills`
+(`skills.dir` in `~/.xmcp/config.toml`), with a `SKILL.md` and an optional
+script:
+
+```
+---
+name: code-review
+description: Code review specialist: review a change for bugs, security, tests and simplicity
+run: bash run.sh
+args: [base]
+---
+<instructions for the agent>
+```
+
+xmcp never runs a script: `skill_get` returns the command (for example
+`bash '/Users/you/.xmcp/skills/code-review/run.sh'`) and Claude runs it with
+Bash, under your normal permissions. Interpreters are limited to
+`skills.interpreters` (default `bash` and `python3`).
+
+When no skill fits, an agent can draft one with `skill_write`. Drafts sit in
+`~/.xmcp/skills/.drafts/` and can't be used until you approve them (see
+`xmcp skills` below). The first skill tool call installs the starter skills
+once: `code-review`, `java-lts`, `postgresql`, `shell-scripting` and
+`write-a-skill`. Edit or delete them freely; they are never reinstalled.
+`skill_export` copies a skill into a project's `.claude/skills`, so Claude Code
+loads it natively.
+
 ## Project root resolution
 
 `serve` picks the project root as follows. The first match wins:
@@ -257,6 +286,10 @@ xmcp say -p ~/code/app freeze deploys        # every agent in another project
 | `lock_release` | `paths?` (default all of yours) | `{"released": n}` |
 | `lock_list` | — | the project's locks and their holders |
 | `agent_finish` | `summary`, `commit_title`, `commit_body?`, `handoff_to?` | commits your locked files, releases your locks, reports to the agent that started you, marks you `done` |
+| `skill_list` | `query?` | approved skills: name and description |
+| `skill_get` | `name` | instructions and the command that runs its script (Claude runs it with Bash) |
+| `skill_write` | `name`, `description`, `instructions`, `script?`, `interpreter?`, `args?` | a draft that waits for your approval, and the command to approve it |
+| `skill_export` | `name`, `dest?` | copies a skill into the project's `.claude/skills` (only when you ask) |
 
 ### Agents
 

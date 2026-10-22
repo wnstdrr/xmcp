@@ -69,6 +69,24 @@ pub struct LockReleaseArgs {
 pub struct NoArgs {}
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct SkillListArgs {
+    /// Keywords; every word must match (default: all skills)
+    pub query: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SkillGetArgs {
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SkillExportArgs {
+    pub name: String,
+    /// Directory to export into (default: <project>/.claude/skills)
+    pub dest: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct FinishArgs {
     /// What you did, for the agent that started you
     pub summary: String,
@@ -114,6 +132,8 @@ pub struct XmcpServer {
     /// `CLAUDE_CODE_SESSION_ID` at startup.
     session: Option<String>,
     agent: Arc<OnceLock<i64>>,
+    /// Starter skills are installed on the first skill tool call.
+    starters: Arc<OnceLock<()>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -143,6 +163,7 @@ impl XmcpServer {
                 .ok()
                 .filter(|s| !s.is_empty()),
             agent: Arc::new(OnceLock::new()),
+            starters: Arc::new(OnceLock::new()),
             tool_router: Self::tool_router() + Self::agent_router(),
         }
     }
@@ -524,6 +545,108 @@ impl XmcpServer {
                 "notified": notified,
                 "handoff": handoff,
             }))
+        });
+        to_result(r)
+    }
+
+    /// The skills directory and settings, installing the starter skills once.
+    fn skills_env(&self) -> (std::path::PathBuf, crate::config::Config) {
+        let cfg = crate::config::load_default();
+        let dir = crate::skills::skills_dir(&cfg);
+        self.starters.get_or_init(|| {
+            if let Err(e) = crate::skills::ensure_starters(&dir) {
+                tracing::warn!("installing starter skills in {}: {e}", dir.display());
+            }
+        });
+        (dir, cfg)
+    }
+
+    fn approved_skill(dir: &Path, name: &str) -> Result<crate::skills::Skill, StoreError> {
+        crate::skills::load(dir)
+            .0
+            .into_iter()
+            .find(|s| !s.draft && s.name == name)
+            .ok_or_else(|| StoreError::Invalid(format!("no skill named {name}")))
+    }
+
+    #[tool(
+        description = "Find skills (shared, reusable instructions and scripts) by keyword. Check here before doing a repeatable task by hand.",
+        input_schema = schema::<SkillListArgs>()
+    )]
+    async fn skill_list(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        let r = parse::<SkillListArgs>(args).map(|a| {
+            let (dir, _) = self.skills_env();
+            let (skills, _) = crate::skills::load(&dir);
+            crate::skills::search(&skills, a.query.as_deref())
+                .into_iter()
+                .map(|s| serde_json::json!({ "name": s.name, "description": s.description }))
+                .collect::<Vec<_>>()
+        });
+        to_result(r)
+    }
+
+    #[tool(
+        description = "Get a skill's instructions and the command to run its script (run it yourself with Bash).",
+        input_schema = schema::<SkillGetArgs>()
+    )]
+    async fn skill_get(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        let r = parse::<SkillGetArgs>(args).and_then(|a| {
+            let (dir, cfg) = self.skills_env();
+            let s = Self::approved_skill(&dir, &a.name)?;
+            let run = crate::skills::run_command(&s, &cfg.skills.interpreters)
+                .map_err(StoreError::Invalid)?;
+            Ok(serde_json::json!({
+                "name": s.name,
+                "description": s.description,
+                "instructions": s.instructions,
+                "run": run,
+                "args": s.args,
+            }))
+        });
+        to_result(r)
+    }
+
+    #[tool(
+        description = "Draft a new skill (instructions, optional script) when none fits. It can't be used until the user approves it: tell them to run the approve command in the result.",
+        input_schema = schema::<crate::skills::NewSkill>()
+    )]
+    async fn skill_write(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        let r = parse::<crate::skills::NewSkill>(args).and_then(|new| {
+            let (dir, cfg) = self.skills_env();
+            let author = self.me().ok().map(|m| format!("@{}", m.handle));
+            let s =
+                crate::skills::write_draft(&dir, &new, author.as_deref(), &cfg.skills.interpreters)
+                    .map_err(StoreError::Invalid)?;
+            let test_with = crate::skills::run_command(&s, &cfg.skills.interpreters)
+                .ok()
+                .flatten();
+            Ok(serde_json::json!({
+                "name": s.name,
+                "status": "draft",
+                "test_with": test_with,
+                "approve": format!("xmcp skills -a {}", s.name),
+            }))
+        });
+        to_result(r)
+    }
+
+    #[tool(
+        description = "Copy an approved skill into a project's .claude/skills so Claude Code loads it natively. Only when the user asks for it.",
+        input_schema = schema::<SkillExportArgs>()
+    )]
+    async fn skill_export(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        let r = parse::<SkillExportArgs>(args).and_then(|a| {
+            let (dir, _) = self.skills_env();
+            let s = Self::approved_skill(&dir, &a.name)?;
+            let dest = match a.dest {
+                Some(d) => std::path::PathBuf::from(d),
+                None => {
+                    let project = self.me().map_or(self.project.clone(), |m| m.project);
+                    Path::new(&project).join(".claude").join("skills")
+                }
+            };
+            let out = crate::skills::export(&s, &dest)?;
+            Ok(serde_json::json!({ "exported_to": out }))
         });
         to_result(r)
     }
