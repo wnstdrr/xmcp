@@ -2,6 +2,7 @@
 //! one previews its conversation), the project feed and chat, and what needs you.
 
 pub mod context;
+pub mod data;
 pub mod term;
 pub mod text;
 

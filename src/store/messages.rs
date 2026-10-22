@@ -104,6 +104,17 @@ impl Store {
         Ok(out)
     }
 
+    /// The newest `limit` messages (in `project`, or everywhere), oldest first.
+    pub fn msg_feed(&self, project: Option<&str>, limit: u32) -> Result<Vec<Message>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{MSG_SELECT} WHERE ?1 IS NULL OR m.project = ?1 ORDER BY m.id DESC LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![project, limit], message_from_row)?;
+        let mut out: Vec<Message> = rows.collect::<rusqlite::Result<_>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
     pub fn msg_mark_read(&mut self, session_id: &str, ids: &[i64]) -> Result<()> {
         let tx = self.write_tx()?;
         for id in ids {

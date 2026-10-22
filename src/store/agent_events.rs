@@ -18,6 +18,20 @@ impl Store {
         Ok(())
     }
 
+    /// The newest `limit` lines of one agent, oldest first.
+    pub fn agent_events_for(&self, session: &str, limit: u32) -> Result<Vec<AgentEventRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, ts, session_id, kind, text FROM agent_events
+             WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![session, limit], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?;
+        let mut out: Vec<AgentEventRow> = rows.collect::<rusqlite::Result<_>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
     /// Lines after id `after`, oldest first.
     pub fn agent_events_since(&self, after: i64, limit: u32) -> Result<Vec<AgentEventRow>> {
         let mut stmt = self.conn.prepare(

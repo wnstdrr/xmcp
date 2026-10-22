@@ -168,6 +168,27 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The newest `limit` hook observations of one session, oldest first.
+    pub fn session_events_for(&self, session: &str, limit: u32) -> Result<Vec<SessionEvent>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, ts, session_id, kind, text, created FROM session_events
+             WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![session, limit], event_from_row)?;
+        let mut out: Vec<SessionEvent> = rows.collect::<rusqlite::Result<_>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
+    /// RFC 3339 time `secs` seconds ago, comparable with stored timestamps.
+    pub fn ts_ago(&self, secs: u64) -> Result<String> {
+        Ok(self.conn.query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1)",
+            [format!("-{secs} seconds")],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn session_events_since(&self, after: i64, limit: u32) -> Result<Vec<SessionEvent>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, ts, session_id, kind, text, created FROM session_events
