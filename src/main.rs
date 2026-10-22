@@ -19,6 +19,15 @@ enum Cmd {
         #[arg(short, long)]
         project: Option<PathBuf>,
     },
+    /// Message agents as yourself: `@handle text` for one, otherwise everyone in the project
+    Say {
+        /// Project root for broadcasts (default: the project of the current directory)
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+        /// `@handle` (optional) and the message
+        #[arg(required = true, trailing_var_arg = true)]
+        text: Vec<String>,
+    },
     /// Show agents (Claude Code sessions) and their status
     Agents {
         /// List agents (the default)
@@ -114,6 +123,30 @@ fn agents(project: Option<PathBuf>, all: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn say(project: Option<PathBuf>, text: Vec<String>) -> anyhow::Result<()> {
+    use xmcp::store::Store;
+    let Some(db) = xmcp::root::global_db_from_env() else {
+        anyhow::bail!("global activity is off (XMCP_GLOBAL=0 or no HOME)")
+    };
+    let (to, words) = match text.split_first() {
+        Some((first, rest)) if first.starts_with('@') => (Some(first.as_str()), rest),
+        _ => (None, &text[..]),
+    };
+    let root = xmcp::root::canonical(&project_root(project)?);
+    let key = root.to_string_lossy();
+    let m = Store::open_path(&db)?.msg_send(&key, None, to, &words.join(" "))?;
+    match &m.recipient_handle {
+        Some(h) => println!("sent #{} to @{h}", m.id),
+        None => {
+            let name = root
+                .file_name()
+                .map_or(key.to_string(), |n| n.to_string_lossy().into_owned());
+            println!("sent #{} to all agents in {name}", m.id)
+        }
+    }
+    Ok(())
+}
+
 fn project_root(flag: Option<PathBuf>) -> anyhow::Result<PathBuf> {
     let env = std::env::var_os(xmcp::root::ENV_VAR).map(PathBuf::from);
     let cwd = std::env::current_dir()?;
@@ -143,6 +176,7 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Hooks { action } => hooks(action),
+        Cmd::Say { project, text } => say(project, text),
         // Listing is the only action so far; `-l` names it explicitly.
         Cmd::Agents {
             list: _,

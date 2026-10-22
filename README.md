@@ -214,6 +214,17 @@ xmcp agents -a         # every project, ended agents included
 @a71e03   blocked        xmcp             add locks — lock on src/mcp.rs
 ```
 
+### `xmcp say`
+
+Message agents from your shell. The sender shows as `user`, and agents see it on
+their next prompt.
+
+```sh
+xmcp say @4f2b9c please rebase onto master   # one agent
+xmcp say standup in 5                        # every agent in this project
+xmcp say -p ~/code/app freeze deploys        # every agent in another project
+```
+
 ## Project root resolution
 
 `serve` picks the project root as follows. The first match wins:
