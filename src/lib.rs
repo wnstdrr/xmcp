@@ -1,3 +1,4 @@
+pub mod config;
 pub mod hook;
 pub mod hooks_config;
 #[cfg(feature = "mcp")]
