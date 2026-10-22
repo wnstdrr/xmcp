@@ -22,6 +22,8 @@ fn update(i: usize) -> SessionUpdate {
         kind: SessionKind::Tool,
         text: Some(format!("Edit src/file{i}.rs")),
         created: None,
+        root: None,
+        claude_pid: None,
     }
 }
 

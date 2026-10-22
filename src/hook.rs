@@ -141,6 +141,8 @@ pub fn parse(json: &str, hide_prompts: bool) -> Vec<SessionUpdate> {
         kind,
         text,
         created,
+        root: None,
+        claude_pid: None,
     };
     let Some(ev) = EVENTS.iter().find(|e| e.name == h.hook_event_name) else {
         return vec![];

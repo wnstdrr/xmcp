@@ -1,6 +1,6 @@
 //! Agents: one row per Claude Code session, with a short handle and a status.
 
-use super::{NOW, Result, Store, StoreError};
+use super::{NOW, Result, SessionKind, SessionUpdate, Store, StoreError};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef};
 use rusqlite::{OptionalExtension, Row, ToSql, params};
 use serde::{Deserialize, Serialize};
@@ -97,6 +97,79 @@ pub(crate) fn handle_for(session_id: &str, taken: impl Fn(&str) -> bool) -> Stri
         .map(|i| format!("{alnum}{i}"))
         .find(|h| !taken(h))
         .expect("some suffix is free")
+}
+
+/// An agent's status after a hook observation (`current` is `None` for a new agent).
+/// `blocked` and `needs_approval` survive the end of a turn; any prompt or tool call clears them.
+pub(crate) fn next_status(
+    current: Option<AgentStatus>,
+    kind: SessionKind,
+    spawned: bool,
+) -> AgentStatus {
+    let between_turns = if spawned {
+        AgentStatus::Idle
+    } else {
+        AgentStatus::Waiting
+    };
+    match kind {
+        SessionKind::Start if spawned => AgentStatus::Working,
+        SessionKind::Start => AgentStatus::Waiting,
+        SessionKind::Prompt | SessionKind::Tool | SessionKind::Write | SessionKind::Read => {
+            AgentStatus::Working
+        }
+        SessionKind::Stop => match current {
+            Some(s @ (AgentStatus::Blocked | AgentStatus::NeedsApproval)) => s,
+            _ => between_turns,
+        },
+        SessionKind::End => AgentStatus::Ended,
+    }
+}
+
+/// Upsert the session's agent for one hook observation. Runs inside `record_session_event`'s transaction.
+pub(crate) fn record(conn: &rusqlite::Connection, u: &SessionUpdate) -> Result<()> {
+    let task = (u.kind == SessionKind::Prompt)
+        .then_some(u.text.as_deref())
+        .flatten();
+    let ended = u.kind == SessionKind::End;
+    match crew_get(conn, &u.session_id)? {
+        None => {
+            let handle = free_handle(conn, &u.session_id)?;
+            let project = u.root.as_deref().unwrap_or(&u.project);
+            conn.execute(
+                &format!(
+                    "INSERT INTO crew (session_id, handle, project, claude_pid, status, task,
+                                       started_at, last_seen, ended_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, {NOW}, {NOW}, CASE WHEN ?7 THEN {NOW} END)"
+                ),
+                params![
+                    u.session_id,
+                    handle,
+                    project,
+                    u.claude_pid,
+                    next_status(None, u.kind, false),
+                    task,
+                    ended
+                ],
+            )?;
+        }
+        Some(m) => {
+            let status = next_status(Some(m.status), u.kind, m.spawned);
+            let keep_reason = status == m.status
+                && matches!(status, AgentStatus::Blocked | AgentStatus::NeedsApproval);
+            conn.execute(
+                &format!(
+                    "UPDATE crew SET status = ?2, last_seen = {NOW},
+                     claude_pid = COALESCE(?3, claude_pid),
+                     task = COALESCE(?4, task),
+                     status_reason = CASE WHEN ?5 THEN status_reason END,
+                     ended_at = CASE WHEN ?6 THEN COALESCE(ended_at, {NOW}) END
+                     WHERE session_id = ?1"
+                ),
+                params![u.session_id, status, u.claude_pid, task, keep_reason, ended],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 const CREW_COLS: &str = "session_id, handle, project, ticket, spawned, parent, depth, claude_pid, \
@@ -254,8 +327,8 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::StoreError;
     use crate::store::tests::temp_store;
+    use crate::store::{SessionKind, StoreError};
 
     #[test]
     fn handle_is_first_six_alnum_lowercased_and_grows_on_collision() {
@@ -331,6 +404,19 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(s.crew_list(&f).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn next_status_table() {
+        use AgentStatus as S;
+        use SessionKind as K;
+        assert_eq!(next_status(None, K::Start, false), S::Waiting);
+        assert_eq!(next_status(None, K::Start, true), S::Working);
+        assert_eq!(next_status(Some(S::Blocked), K::Tool, false), S::Working);
+        assert_eq!(next_status(Some(S::Blocked), K::Stop, false), S::Blocked);
+        assert_eq!(next_status(Some(S::Working), K::Stop, true), S::Idle);
+        assert_eq!(next_status(Some(S::Working), K::Stop, false), S::Waiting);
+        assert_eq!(next_status(Some(S::Working), K::End, false), S::Ended);
     }
 
     #[test]

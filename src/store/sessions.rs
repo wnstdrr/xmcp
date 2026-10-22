@@ -1,6 +1,6 @@
 //! Claude Code sessions as reported by hooks (`xmcp hook`), kept in the global DB.
 
-use super::{NOW, Result, Store};
+use super::{NOW, Result, Store, crew};
 use rusqlite::{OptionalExtension, Row, params};
 
 str_enum! {
@@ -53,6 +53,10 @@ pub struct SessionUpdate {
     pub text: Option<String>,
     /// Write events: whether a new memory was created.
     pub created: Option<bool>,
+    /// Project key (canonical project root) for the session's agent; `None` uses `project`.
+    pub root: Option<String>,
+    /// The `claude` process running the session.
+    pub claude_pid: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -134,6 +138,7 @@ impl Store {
             ),
             params![u.session_id, u.kind.as_str(), u.text, u.created],
         )?;
+        crew::record(&tx, u)?;
         tx.commit()?;
         Ok(())
     }
@@ -206,6 +211,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::AgentStatus;
     use crate::store::tests::temp_store;
 
     fn up(kind: SessionKind, text: Option<&str>) -> SessionUpdate {
@@ -215,7 +221,51 @@ mod tests {
             kind,
             text: text.map(String::from),
             created: None,
+            root: Some("/r/proj".into()),
+            claude_pid: Some(99),
         }
+    }
+
+    #[test]
+    fn hook_events_drive_crew_row() {
+        let (_d, mut s) = temp_store();
+        s.record_session_event(&up(SessionKind::Start, None))
+            .unwrap();
+        let m = s.crew_get("s-1").unwrap().unwrap();
+        assert_eq!(
+            (
+                m.handle.as_str(),
+                m.project.as_str(),
+                m.status,
+                m.claude_pid
+            ),
+            ("s1", "/r/proj", AgentStatus::Waiting, Some(99))
+        );
+        s.record_session_event(&up(SessionKind::Prompt, Some("fix auth")))
+            .unwrap();
+        let m = s.crew_get("s-1").unwrap().unwrap();
+        assert_eq!(
+            (m.status, m.task.as_deref()),
+            (AgentStatus::Working, Some("fix auth"))
+        );
+    }
+
+    #[test]
+    fn ended_session_revives_with_same_handle() {
+        let (_d, mut s) = temp_store();
+        s.record_session_event(&up(SessionKind::Prompt, Some("a")))
+            .unwrap();
+        s.record_session_event(&up(SessionKind::End, None)).unwrap();
+        let m = s.crew_get("s-1").unwrap().unwrap();
+        assert_eq!(m.status, AgentStatus::Ended);
+        assert!(m.ended_at.is_some());
+        s.record_session_event(&up(SessionKind::Prompt, Some("b")))
+            .unwrap();
+        let m = s.crew_get("s-1").unwrap().unwrap();
+        assert_eq!(
+            (m.status, m.ended_at, m.handle.as_str()),
+            (AgentStatus::Working, None, "s1")
+        );
     }
 
     #[test]
