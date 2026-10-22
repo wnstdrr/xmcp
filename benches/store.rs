@@ -3,7 +3,7 @@
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
-use xmcp::store::{MemoryKind, SessionKind, SessionUpdate, Store, WriteMemory};
+use xmcp::store::{Access, MemoryKind, SessionKind, SessionUpdate, Store, WriteMemory};
 
 fn note(i: usize) -> WriteMemory {
     WriteMemory {
@@ -12,6 +12,8 @@ fn note(i: usize) -> WriteMemory {
         body: format!("decision {i}: use jwt auth tokens with refresh rotation, item {i}"),
         tags: vec!["auth".into(), format!("t{}", i % 10)],
         id: None,
+        scope: None,
+        to: None,
     }
 }
 
@@ -34,7 +36,9 @@ fn memory_write(c: &mut Criterion) {
     c.bench_function("memory_write", |b| {
         b.iter(|| {
             i += 1;
-            store.memory_write(None, black_box(&note(i))).unwrap()
+            store
+                .memory_write(None, &Access::default(), black_box(&note(i)))
+                .unwrap()
         })
     });
 }
@@ -43,12 +47,14 @@ fn memory_search(c: &mut Criterion) {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path()).unwrap();
     for i in 0..1_000 {
-        store.memory_write(None, &note(i)).unwrap();
+        store
+            .memory_write(None, &Access::default(), &note(i))
+            .unwrap();
     }
     c.bench_function("memory_search/1k_memories", |b| {
         b.iter(|| {
             store
-                .memory_search(None, black_box("jwt refresh"), Some(10))
+                .memory_search(None, &Access::default(), black_box("jwt refresh"), Some(10))
                 .unwrap()
         })
     });

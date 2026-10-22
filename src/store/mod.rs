@@ -37,7 +37,9 @@ mod sessions;
 
 pub use crew::{AgentStatus, CrewFilter, CrewMember};
 pub use events::{Agent, Event, EventDetail, EventKind};
-pub use memory::{ListFilter, Memory, MemoryKind, MemorySummary, SearchHit, WriteMemory};
+pub use memory::{
+    Access, ListFilter, Memory, MemoryKind, MemorySummary, Scope, SearchHit, WriteMemory,
+};
 pub use messages::Message;
 pub use sessions::{Session, SessionEvent, SessionKind, SessionState, SessionUpdate};
 
@@ -64,7 +66,7 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 /// SQL expression producing an RFC 3339 UTC timestamp with milliseconds.
 pub(crate) const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 
-const MIGRATIONS: &[&str] = &[
+pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("v1.sql"),
     include_str!("v2.sql"),
     include_str!("v3.sql"),

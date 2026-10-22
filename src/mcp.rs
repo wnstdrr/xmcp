@@ -1,5 +1,5 @@
 use crate::store::{
-    AgentStatus, CrewFilter, CrewMember, ListFilter, Store, StoreError, WriteMemory,
+    Access, AgentStatus, CrewFilter, CrewMember, ListFilter, Store, StoreError, WriteMemory,
 };
 use rmcp::{
     ErrorData as McpError, Peer, RoleServer, ServerHandler, ServiceExt,
@@ -196,7 +196,8 @@ impl XmcpServer {
         args: JsonObject,
     ) -> Result<CallToolResult, McpError> {
         let agent = self.agent_for(&meta, &peer);
-        let r = parse::<WriteMemory>(args).and_then(|w| self.store().memory_write(agent, &w));
+        let r = parse::<WriteMemory>(args)
+            .and_then(|w| self.store().memory_write(agent, &Access::default(), &w));
         to_result(r.map(|id| serde_json::json!({ "id": id })))
     }
 
@@ -211,7 +212,10 @@ impl XmcpServer {
         args: JsonObject,
     ) -> Result<CallToolResult, McpError> {
         let agent = self.agent_for(&meta, &peer);
-        to_result(parse::<GetArgs>(args).and_then(|a| self.store().memory_get(agent, a.id)))
+        to_result(
+            parse::<GetArgs>(args)
+                .and_then(|a| self.store().memory_get(agent, &Access::default(), a.id)),
+        )
     }
 
     #[tool(
@@ -225,7 +229,10 @@ impl XmcpServer {
         args: JsonObject,
     ) -> Result<CallToolResult, McpError> {
         let agent = self.agent_for(&meta, &peer);
-        to_result(parse::<ListFilter>(args).and_then(|f| self.store().memory_list(agent, &f)))
+        to_result(
+            parse::<ListFilter>(args)
+                .and_then(|f| self.store().memory_list(agent, &Access::default(), &f)),
+        )
     }
 
     #[tool(
@@ -239,8 +246,10 @@ impl XmcpServer {
         args: JsonObject,
     ) -> Result<CallToolResult, McpError> {
         let agent = self.agent_for(&meta, &peer);
-        let r = parse::<SearchArgs>(args)
-            .and_then(|a| self.store().memory_search(agent, &a.query, a.limit));
+        let r = parse::<SearchArgs>(args).and_then(|a| {
+            self.store()
+                .memory_search(agent, &Access::default(), &a.query, a.limit)
+        });
         to_result(r)
     }
 }
