@@ -16,7 +16,8 @@ fn hook(global: &Path, input: &str, extra_env: &[(&str, &str)]) -> (i32, String)
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_xmcp"));
     cmd.arg("hook")
         .env("XMCP_GLOBAL_DB", global)
-        .env_remove("XMCP_GLOBAL");
+        .env_remove("XMCP_GLOBAL")
+        .env_remove("CLAUDE_PID");
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -69,6 +70,28 @@ fn hook_records_a_session_silently() {
         .collect();
     use SessionKind::*;
     assert_eq!(kinds, vec![Start, Prompt, Tool, Tool, Read, Stop]);
+}
+
+#[test]
+fn hook_records_crew_at_project_root_from_subdir() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join("a/b")).unwrap();
+    let g = dir.path().join("global.db");
+    let input = fixture("SessionStart").replace("/r/proj", repo.join("a/b").to_str().unwrap());
+    let (code, out) = hook(&g, &input, &[("CLAUDE_PID", "4242")]);
+    assert_eq!((code, out.as_str()), (0, ""));
+    let m = Store::open_path(&g)
+        .unwrap()
+        .crew_get("s-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        m.project,
+        std::fs::canonicalize(&repo).unwrap().to_string_lossy()
+    );
+    assert_eq!(m.claude_pid, Some(4242));
 }
 
 #[test]

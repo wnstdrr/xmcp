@@ -201,9 +201,16 @@ pub fn run() {
         return;
     }
     let hide = std::env::var(PROMPTS_ENV).as_deref() == Ok("0");
-    let updates = parse(&input, hide);
-    if updates.is_empty() {
+    let mut updates = parse(&input, hide);
+    let Some(first) = updates.first() else {
         return;
+    };
+    let root =
+        (!first.project.is_empty()).then(|| crate::root::project_key(Path::new(&first.project)));
+    let claude_pid = crate::pid::claude_pid();
+    for u in &mut updates {
+        u.root = root.clone();
+        u.claude_pid = claude_pid;
     }
     let mut store = match Store::open_path(&db) {
         Ok(s) => s,

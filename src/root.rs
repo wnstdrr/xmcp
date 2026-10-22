@@ -41,6 +41,18 @@ pub fn resolve(flag: Option<&Path>, env: Option<&Path>, cwd: &Path) -> PathBuf {
         .to_path_buf()
 }
 
+/// `p` with symlinks resolved, or as given if that fails.
+pub fn canonical(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// The key agents of one project share: the canonical project root of `cwd`.
+pub fn project_key(cwd: &Path) -> String {
+    canonical(&resolve(None, None, cwd))
+        .to_string_lossy()
+        .into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,6 +114,22 @@ mod tests {
         let sub = inner.join("src");
         fs::create_dir_all(&sub).unwrap();
         assert_eq!(resolve(None, None, &sub), inner);
+    }
+
+    #[test]
+    fn project_key_is_canonical_root_of_subdir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(repo.join("a/b")).unwrap();
+        assert_eq!(
+            project_key(&repo.join("a/b")),
+            canonical(&repo).to_string_lossy()
+        );
+        assert_eq!(
+            canonical(Path::new("/no/such/dir")),
+            Path::new("/no/such/dir")
+        );
     }
 
     #[test]
