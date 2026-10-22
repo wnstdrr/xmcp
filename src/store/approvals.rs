@@ -85,10 +85,22 @@ impl Store {
         self.approval_close(id, "expired", None)
     }
 
-    /// Pending approvals, oldest first.
+    /// Expire `session`'s pending approvals (it has stopped; nobody waits for them).
+    pub fn approvals_expire_for(&mut self, session: &str) -> Result<usize> {
+        Ok(self.conn.execute(
+            &format!(
+                "UPDATE approvals SET status = 'expired', reason = 'agent stopped', decided_at = {NOW}
+                 WHERE session_id = ?1 AND status = 'pending'"
+            ),
+            [session],
+        )?)
+    }
+
+    /// Pending approvals of running agents, oldest first.
     pub fn approvals_pending(&self) -> Result<Vec<Approval>> {
         let mut stmt = self.conn.prepare(&format!(
-            "{APPROVAL_SELECT} WHERE a.status = 'pending' ORDER BY a.id"
+            "{APPROVAL_SELECT} WHERE a.status = 'pending'
+               AND c.status NOT IN ('done', 'failed', 'ended') ORDER BY a.id"
         ))?;
         let rows = stmt.query_map([], approval_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -100,8 +112,28 @@ mod tests {
     use crate::store::tests::temp_store;
 
     #[test]
+    fn approvals_go_with_their_agent() {
+        let (_d, mut s) = temp_store();
+        s.crew_ensure("s1", "/r/p", None).unwrap();
+        let id = s
+            .approval_request("s1", "Bash", &serde_json::json!({"command": "ls"}))
+            .unwrap();
+        s.approvals_expire_for("s1").unwrap();
+        assert!(s.approvals_pending().unwrap().is_empty());
+        assert_eq!(s.approval_get(id).unwrap().unwrap().status, "expired");
+        // a pending one whose agent has ended isn't listed either
+        s.crew_ensure("s2", "/r/p", None).unwrap();
+        s.approval_request("s2", "Bash", &serde_json::json!({}))
+            .unwrap();
+        s.crew_set_status("s2", crate::store::AgentStatus::Ended, None)
+            .unwrap();
+        assert!(s.approvals_pending().unwrap().is_empty());
+    }
+
+    #[test]
     fn decide_once_then_report_status() {
         let (_d, mut s) = temp_store();
+        s.crew_ensure("s1", "/r/p", None).unwrap();
         let id = s
             .approval_request("s1", "Bash", &serde_json::json!({"command": "ls"}))
             .unwrap();

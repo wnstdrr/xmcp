@@ -254,7 +254,11 @@ its task, who started it, to lock files, never push, and to finish with
   (`msg_send`, `xmcp say @handle …`) starts its next turn. Idle for
   `agents.idle_close_secs` (30 min), or `done` after `agent_finish`, it is closed.
 - The daemon exits after `daemon.idle_exit_secs` with no agents and no requests.
-  Stopping it stops its agents.
+  Stopping it stops its agents, including whatever they started (each agent
+  runs in its own process group). If the daemon dies without stopping them, the
+  next one ends them when it starts.
+- The daemon reads `~/.xmcp/config.toml` when it starts; restart it (it exits
+  when idle) for changes to caps, `claude_bin` or timeouts to apply.
 
 ```sh
 xmcp agents -s "add a /health endpoint" -t PREF-322   # start one (in this project)

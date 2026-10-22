@@ -367,3 +367,32 @@ fn cli_spawn_starts_the_daemon_and_kill_stops_the_agent() {
     wait_for(|| status(&d, &h) == "ended");
     assert_eq!(req(&d, json!({"op":"ping"}))["ok"], true); // daemon still up for others
 }
+
+#[test]
+fn agents_run_in_their_own_project_whatever_the_daemon_had() {
+    let d = tempfile::tempdir().unwrap();
+    let _daemon = start_daemon_env(&d, "", &[("XMCP_PROJECT", "/somewhere/else")]);
+    let h = spawn_handle(&d, "env?");
+    wait_for(|| events(&d).iter().any(|e| e.0 == "assistant"));
+    let said = events(&d)
+        .into_iter()
+        .find(|e| e.0 == "assistant")
+        .unwrap()
+        .1;
+    assert_eq!(said, format!("echo: XMCP_PROJECT={}", proj(&d)));
+    assert_eq!(crew(&d, &h).project, proj(&d));
+}
+
+#[test]
+fn a_new_daemon_ends_the_agents_of_one_that_died() {
+    let d = tempfile::tempdir().unwrap();
+    let mut first = start_daemon(&d);
+    let h = spawn_handle(&d, "hi");
+    wait_for(|| status(&d, &h) == "idle");
+    unsafe { libc::kill(first.id() as i32, libc::SIGKILL) };
+    first.wait().unwrap();
+    assert_eq!(status(&d, &h), "idle"); // nobody noticed yet
+    let _second = start_daemon(&d);
+    wait_for(|| status(&d, &h) == "ended");
+    assert_eq!(crew(&d, &h).status_reason.as_deref(), Some("daemon died"));
+}

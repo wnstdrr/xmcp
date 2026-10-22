@@ -66,6 +66,7 @@ pub async fn run() -> anyhow::Result<()> {
     }
     pidfile.set_len(0)?;
     std::fs::write(&pid_path, std::process::id().to_string())?;
+    agents::end_orphans();
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock)?;
     let shared: Shared = Arc::new(Mutex::new(Daemon {
@@ -76,9 +77,10 @@ pub async fn run() -> anyhow::Result<()> {
         shutting_down: false,
     }));
     let mut tick = tokio::time::interval(Duration::from_secs(1));
-    let (mut term, mut int) = (
+    let (mut term, mut int, mut hup) = (
         signal(SignalKind::terminate())?,
         signal(SignalKind::interrupt())?,
+        signal(SignalKind::hangup())?,
     );
     loop {
         tokio::select! {
@@ -96,6 +98,7 @@ pub async fn run() -> anyhow::Result<()> {
             }
             _ = term.recv() => break,
             _ = int.recv() => break,
+            _ = hup.recv() => break,
         }
     }
     agents::shutdown(&shared).await;

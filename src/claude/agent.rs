@@ -33,6 +33,8 @@ pub struct AgentProc {
     child: Child,
     stdin: Option<ChildStdin>,
     log: Option<PathBuf>,
+    /// The process group `claude` leads: it and everything it starts.
+    pgid: Option<i32>,
 }
 
 /// `$XMCP_AGENT_LOGS`, else `~/.xmcp/agents`.
@@ -59,10 +61,14 @@ pub async fn spawn(
         } else {
             Stdio::null()
         })
+        // Its own process group, so stopping it stops what it started too.
+        .process_group(0)
         .kill_on_drop(true);
     for k in IDENTITY_ENV {
         cmd.env_remove(k);
     }
+    // Hooks prefer $XMCP_PROJECT over the cwd; the daemon's own must not leak in.
+    cmd.env("XMCP_PROJECT", &opts.cwd);
     let mut child = cmd.spawn()?;
     let stdout = child.stdout.take().expect("piped stdout");
     let stdin = child.stdin.take();
@@ -92,7 +98,13 @@ pub async fn spawn(
             }
         }
     });
-    let mut proc = AgentProc { child, stdin, log };
+    let pgid = child.id().and_then(|p| i32::try_from(p).ok());
+    let mut proc = AgentProc {
+        child,
+        stdin,
+        log,
+        pgid,
+    };
     // A process that dies at once breaks the pipe; the closed event channel
     // tells the caller, with its stderr.
     let _ = proc.send(first).await;
@@ -116,8 +128,31 @@ impl AgentProc {
         self.stdin.take();
     }
 
+    /// Stop `claude` and everything it started: SIGTERM to the group, SIGKILL
+    /// to whatever is left a moment later.
     pub fn kill(&mut self) {
+        self.signal_group(libc::SIGTERM);
         let _ = self.child.start_kill();
+        if let Some(pgid) = self.pgid {
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                // SAFETY: signalling a process group we created; errors ignored.
+                unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            });
+        }
+    }
+
+    /// Stop anything `claude` left running after it exited (background shells,
+    /// dev servers).
+    pub fn reap_group(&self) {
+        self.signal_group(libc::SIGKILL);
+    }
+
+    fn signal_group(&self, sig: i32) {
+        if let Some(pgid) = self.pgid {
+            // SAFETY: signalling a process group we created; errors ignored.
+            unsafe { libc::killpg(pgid, sig) };
+        }
     }
 
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
@@ -152,6 +187,42 @@ mod tests {
             args: vec![],
             log_dir: None,
         }
+    }
+
+    #[tokio::test]
+    async fn kill_takes_the_agents_own_processes_with_it() {
+        // stand-in for FAKE_MODE=bg without touching this process's env
+        let mut opts = fake();
+        opts.claude_bin = "/usr/bin/env".into();
+        opts.args = vec![
+            "FAKE_MODE=bg".into(),
+            format!(
+                "{}/tests/fixtures/fake_claude.py",
+                env!("CARGO_MANIFEST_DIR")
+            ),
+        ];
+        let (mut p, mut rx) = spawn(&opts, "hi").await.unwrap();
+        let mut bg = None;
+        while let Some(e) = rx.recv().await {
+            if let StreamEvent::Assistant { text, .. } = e {
+                bg = text
+                    .rsplit("bg=")
+                    .next()
+                    .and_then(|n| n.parse::<i64>().ok());
+                break;
+            }
+        }
+        let bg = bg.expect("fake reported its background pid");
+        assert!(crate::pid::pid_alive(bg));
+        p.kill();
+        p.wait().await.unwrap();
+        for _ in 0..40 {
+            if !crate::pid::pid_alive(bg) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("background process {bg} outlived its agent");
     }
 
     #[tokio::test]

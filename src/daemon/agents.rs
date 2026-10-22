@@ -247,7 +247,13 @@ async fn follow(shared: Shared, session: String, mut rx: mpsc::Receiver<StreamEv
     let Some(running) = shared.lock().await.children.remove(&session) else {
         return;
     };
-    let status = running.proc.lock().await.wait().await;
+    let status = {
+        let mut p = running.proc.lock().await;
+        let status = p.wait().await;
+        p.reap_group();
+        status
+    };
+    let _ = g.approvals_expire_for(&session);
     if shared.lock().await.shutting_down {
         return;
     }
@@ -406,11 +412,37 @@ pub(super) async fn shutdown(shared: &Shared) {
     let mut g = global().ok();
     for (session, proc) in children {
         proc.lock().await.kill();
-        if let Some(g) = g.as_mut()
-            && let Ok(Some(m)) = g.crew_get(&session)
-            && m.status.is_live()
-        {
-            let _ = g.crew_set_status(&session, AgentStatus::Ended, Some("daemon stopped"));
+        if let Some(g) = g.as_mut() {
+            let _ = g.approvals_expire_for(&session);
+            if let Ok(Some(m)) = g.crew_get(&session)
+                && m.status.is_live()
+            {
+                let _ = g.crew_set_status(&session, AgentStatus::Ended, Some("daemon stopped"));
+            }
         }
+    }
+}
+
+/// Agents a dead daemon left behind: there is only ever one daemon, so any
+/// running agent xmcp started is an orphan. Stop its process group and end it.
+pub(super) fn end_orphans() {
+    let Ok(mut g) = global() else {
+        return;
+    };
+    let Ok(live) = g.crew_list(&crate::store::CrewFilter {
+        all: false,
+        ..Default::default()
+    }) else {
+        return;
+    };
+    for m in live.into_iter().filter(|m| m.spawned) {
+        if let Some(pid) = m.claude_pid.and_then(|p| i32::try_from(p).ok())
+            && crate::pid::pid_alive(pid as i64)
+        {
+            // SAFETY: claude leads its own process group (pgid == pid).
+            unsafe { libc::killpg(pid, libc::SIGTERM) };
+        }
+        let _ = g.approvals_expire_for(&m.session_id);
+        let _ = g.crew_set_status(&m.session_id, AgentStatus::Ended, Some("daemon died"));
     }
 }
