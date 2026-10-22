@@ -93,7 +93,9 @@ pub async fn spawn(
         }
     });
     let mut proc = AgentProc { child, stdin, log };
-    proc.send(first).await?;
+    // A process that dies at once breaks the pipe; the closed event channel
+    // tells the caller, with its stderr.
+    let _ = proc.send(first).await;
     Ok((proc, rx))
 }
 

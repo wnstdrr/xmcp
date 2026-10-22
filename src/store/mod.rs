@@ -29,6 +29,7 @@ macro_rules! str_enum {
     };
 }
 
+mod agent_events;
 mod crew;
 mod events;
 mod locks;
@@ -36,6 +37,7 @@ mod memory;
 mod messages;
 mod sessions;
 
+pub use agent_events::AgentEventRow;
 pub use crew::{AgentStatus, CrewFilter, CrewMember};
 pub use events::{Agent, Event, EventDetail, EventKind};
 pub use locks::Lock;
@@ -77,6 +79,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("v4.sql"),
     include_str!("v5.sql"),
     include_str!("v6.sql"),
+    include_str!("v7.sql"),
 ];
 
 fn is_busy(e: &rusqlite::Error) -> bool {

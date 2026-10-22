@@ -363,7 +363,8 @@ impl Store {
         Ok(gone.len())
     }
 
-    /// Mark an agent as started by xmcp, under `parent` (one level deeper) with `ticket`.
+    /// Mark an agent as started by xmcp, under `parent` (one level deeper) with
+    /// `ticket`. Without a parent the user started it: depth 1.
     pub fn crew_mark_spawned(
         &mut self,
         session_id: &str,
@@ -373,7 +374,7 @@ impl Store {
         let tx = self.write_tx()?;
         let n = tx.execute(
             "UPDATE crew SET spawned = 1, parent = ?2, ticket = ?3,
-             depth = COALESCE((SELECT depth + 1 FROM crew WHERE session_id = ?2), 0)
+             depth = COALESCE((SELECT depth + 1 FROM crew WHERE session_id = ?2), 1)
              WHERE session_id = ?1",
             params![session_id, parent, ticket],
         )?;

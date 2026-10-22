@@ -1,6 +1,7 @@
 //! `xmcp -d`: one per user. Owns the agents xmcp starts, answers requests on a
 //! Unix socket, and exits once it has had nothing to do for a while.
 
+mod agents;
 pub mod client;
 pub mod proto;
 
@@ -33,6 +34,11 @@ pub fn socket_path() -> PathBuf {
 struct Daemon {
     cfg: Config,
     last_activity: Instant,
+    /// Running agents by session id.
+    children: std::collections::HashMap<String, agents::Running>,
+    /// Spawns past the cap check that haven't started yet.
+    starting: usize,
+    shutting_down: bool,
 }
 
 type Shared = Arc<Mutex<Daemon>>;
@@ -65,6 +71,9 @@ pub async fn run() -> anyhow::Result<()> {
     let shared: Shared = Arc::new(Mutex::new(Daemon {
         cfg: crate::config::load_default(),
         last_activity: Instant::now(),
+        children: Default::default(),
+        starting: 0,
+        shutting_down: false,
     }));
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let (mut term, mut int) = (
@@ -79,6 +88,7 @@ pub async fn run() -> anyhow::Result<()> {
                 }
             }
             _ = tick.tick() => {
+                agents::close_finished(&shared).await;
                 if idle_long_enough(&shared).await {
                     break;
                 }
@@ -87,15 +97,19 @@ pub async fn run() -> anyhow::Result<()> {
             _ = int.recv() => break,
         }
     }
+    agents::shutdown(&shared).await;
     let _ = std::fs::remove_file(&sock);
     let _ = std::fs::remove_file(&pid_path);
     drop(pidfile);
     Ok(())
 }
 
+/// No agents, none starting, and no requests for `idle_exit_secs`.
 async fn idle_long_enough(shared: &Shared) -> bool {
     let d = shared.lock().await;
-    d.last_activity.elapsed() >= Duration::from_secs(d.cfg.daemon.idle_exit_secs)
+    d.children.is_empty()
+        && d.starting == 0
+        && d.last_activity.elapsed() >= Duration::from_secs(d.cfg.daemon.idle_exit_secs)
 }
 
 async fn serve_conn(shared: Shared, stream: UnixStream) {
@@ -115,8 +129,22 @@ async fn serve_conn(shared: Shared, stream: UnixStream) {
 
 async fn dispatch(shared: &Shared, req: Request) -> Value {
     shared.lock().await.last_activity = Instant::now();
-    match req {
-        Request::Ping => proto::ok(json!({ "pid": std::process::id() })),
-        _ => proto::err("not implemented"),
+    let r = match req {
+        Request::Ping => Ok(json!({ "pid": std::process::id() })),
+        Request::Spawn {
+            project,
+            task,
+            parent,
+            ticket,
+        } => agents::spawn(shared, project, task, parent, ticket).await,
+        Request::Send { handle, text } => agents::send(shared, &handle, &text).await,
+        Request::Kill { handle } => agents::kill(shared, &handle).await,
+        Request::List => agents::list(shared).await,
+    };
+    // A long spawn shouldn't count as idle time.
+    shared.lock().await.last_activity = Instant::now();
+    match r {
+        Ok(v) => proto::ok(v),
+        Err(e) => proto::err(e),
     }
 }
