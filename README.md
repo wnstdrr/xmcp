@@ -261,6 +261,16 @@ once: `code-review`, `java-lts`, `postgresql`, `shell-scripting` and
 `skill_export` copies a skill into a project's `.claude/skills`, so Claude Code
 loads it natively.
 
+### `xmcp skills`
+
+```sh
+xmcp skills                 # skills, drafts waiting for approval, broken skills (same as -l)
+xmcp skills -s greet        # review a draft (SKILL.md and its script)
+xmcp skills -a greet        # approve it: it replaces any skill of that name
+xmcp skills -r greet        # reject (delete) the draft
+xmcp skills -e greet        # copy it into this project's .claude/skills (-p for another project)
+```
+
 ## Project root resolution
 
 `serve` picks the project root as follows. The first match wins:

@@ -86,3 +86,60 @@ fn say_sends_direct_and_broadcast_as_user() {
     let o = say(&["@nobody", "hi"]);
     assert!(!o.status.success());
 }
+
+#[test]
+fn skills_cli_lists_reviews_and_approves() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.toml");
+    let skills = dir.path().join("skills");
+    std::fs::write(&cfg, format!("[skills]\ndir = \"{}\"\n", skills.display())).unwrap();
+    xmcp::skills::write_draft(
+        &skills,
+        &xmcp::skills::NewSkill {
+            name: "greet".into(),
+            description: "say hi".into(),
+            instructions: "go".into(),
+            script: Some("echo hi".into()),
+            interpreter: None,
+            args: None,
+        },
+        Some("@abcdef"),
+        &["bash".into()],
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_xmcp"))
+            .arg("skills")
+            .args(args)
+            .env("XMCP_CONFIG", &cfg)
+            .output()
+            .unwrap()
+    };
+    let l = String::from_utf8(run(&[]).stdout).unwrap();
+    assert!(
+        l.contains("postgresql")
+            && l.contains("drafts:")
+            && l.contains("greet")
+            && l.contains("by @abcdef"),
+        "{l}"
+    );
+    let s = String::from_utf8(run(&["-s", "greet"]).stdout).unwrap();
+    assert!(
+        s.contains("name: greet") && s.contains("--- run.sh ---\necho hi"),
+        "{s}"
+    );
+    assert_eq!(
+        String::from_utf8(run(&["-a", "greet"]).stdout)
+            .unwrap()
+            .trim(),
+        "approved greet"
+    );
+    assert!(!run(&["-a", "greet"]).status.success()); // no draft left
+    let p = dir.path().join("proj");
+    std::fs::create_dir_all(p.join(".git")).unwrap();
+    let e = String::from_utf8(run(&["-e", "greet", "-p", p.to_str().unwrap()]).stdout).unwrap();
+    assert!(
+        e.starts_with("exported to ") && p.join(".claude/skills/greet/SKILL.md").exists(),
+        "{e}"
+    );
+}

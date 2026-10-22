@@ -28,6 +28,28 @@ enum Cmd {
         #[arg(required = true, trailing_var_arg = true)]
         text: Vec<String>,
     },
+    /// List skills and review, approve, reject or export them
+    #[command(group(clap::ArgGroup::new("action").multiple(false)))]
+    Skills {
+        /// List skills, drafts and broken skills (the default)
+        #[arg(short, long, group = "action")]
+        list: bool,
+        /// Print a skill (its draft, if any) and its script for review
+        #[arg(short, long, group = "action", value_name = "NAME")]
+        show: Option<String>,
+        /// Approve a draft: it replaces the skill of that name
+        #[arg(short, long, group = "action", value_name = "NAME")]
+        approve: Option<String>,
+        /// Reject (delete) a draft
+        #[arg(short, long, group = "action", value_name = "NAME")]
+        reject: Option<String>,
+        /// Copy a skill into the project's .claude/skills
+        #[arg(short, long, group = "action", value_name = "NAME")]
+        export: Option<String>,
+        /// Project for --export (default: the project of the current directory)
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+    },
     /// Show agents (Claude Code sessions) and their status
     Agents {
         /// List agents (the default)
@@ -147,6 +169,81 @@ fn say(project: Option<PathBuf>, text: Vec<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
+struct SkillsCmd {
+    show: Option<String>,
+    approve: Option<String>,
+    reject: Option<String>,
+    export: Option<String>,
+    project: Option<PathBuf>,
+}
+
+fn skills(c: SkillsCmd) -> anyhow::Result<()> {
+    use xmcp::skills as sk;
+    let cfg = xmcp::config::load_default();
+    let dir = sk::skills_dir(&cfg);
+    sk::ensure_starters(&dir)?;
+    let fail = |e: String| anyhow::anyhow!(e);
+    if let Some(name) = c.approve {
+        sk::approve(&dir, &name).map_err(fail)?;
+        println!("approved {name}");
+        return Ok(());
+    }
+    if let Some(name) = c.reject {
+        sk::reject(&dir, &name).map_err(fail)?;
+        println!("rejected {name}");
+        return Ok(());
+    }
+    let (all, broken) = sk::load(&dir);
+    let find = |name: &str, draft: bool| all.iter().find(|s| s.name == name && s.draft == draft);
+    if let Some(name) = c.show {
+        let s = find(&name, true)
+            .or_else(|| find(&name, false))
+            .ok_or_else(|| anyhow::anyhow!("no skill named {name}"))?;
+        print!("{}", std::fs::read_to_string(s.dir.join("SKILL.md"))?);
+        let mut files: Vec<_> = std::fs::read_dir(&s.dir)?
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|f| f != "SKILL.md")
+            .collect();
+        files.sort();
+        for f in files {
+            println!(
+                "--- {f} ---\n{}",
+                std::fs::read_to_string(s.dir.join(&f))?.trim_end()
+            );
+        }
+        return Ok(());
+    }
+    if let Some(name) = c.export {
+        let s = find(&name, false).ok_or_else(|| anyhow::anyhow!("no skill named {name}"))?;
+        let root = project_root(c.project)?;
+        let out = sk::export(s, &root.join(".claude").join("skills"))?;
+        println!("exported to {}", out.display());
+        return Ok(());
+    }
+    for s in all.iter().filter(|s| !s.draft) {
+        println!("{:<20} {}", s.name, s.description);
+    }
+    let drafts: Vec<_> = all.iter().filter(|s| s.draft).collect();
+    if !drafts.is_empty() {
+        println!("drafts:");
+        for s in drafts {
+            let by = s.author.as_deref().unwrap_or("the user");
+            println!(
+                "{:<20} {}  (by {by}; xmcp skills -s {} to review)",
+                s.name, s.description, s.name
+            );
+        }
+    }
+    if !broken.is_empty() {
+        println!("broken:");
+        for b in broken {
+            println!("{}: {}", b.dir.display(), b.reason);
+        }
+    }
+    Ok(())
+}
+
 fn project_root(flag: Option<PathBuf>) -> anyhow::Result<PathBuf> {
     let env = std::env::var_os(xmcp::root::ENV_VAR).map(PathBuf::from);
     let cwd = std::env::current_dir()?;
@@ -177,6 +274,21 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::Hooks { action } => hooks(action),
         Cmd::Say { project, text } => say(project, text),
+        // Listing is the default; `-l` names it explicitly.
+        Cmd::Skills {
+            list: _,
+            show,
+            approve,
+            reject,
+            export,
+            project,
+        } => skills(SkillsCmd {
+            show,
+            approve,
+            reject,
+            export,
+            project,
+        }),
         // Listing is the only action so far; `-l` names it explicitly.
         Cmd::Agents {
             list: _,
