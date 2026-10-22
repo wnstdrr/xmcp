@@ -44,6 +44,10 @@ required-features = ["mcp"]
 name = "agents_cli"
 required-features = ["mcp"]
 
+[[test]]
+name = "daemon"
+required-features = ["mcp"]
+
 [dev-dependencies]
 criterion = "0.8"
 rmcp = { version = "3.5.1", features = ["client", "transport-child-process"] }

@@ -1,6 +1,8 @@
 #[cfg(feature = "mcp")]
 pub mod claude;
 pub mod config;
+#[cfg(feature = "mcp")]
+pub mod daemon;
 pub mod git;
 pub mod hook;
 pub mod hooks_config;

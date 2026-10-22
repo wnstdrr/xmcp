@@ -6,9 +6,13 @@ use std::path::PathBuf;
     version,
     about = "Shared project memory MCP server + Claude Code session hooks"
 )]
+#[command(args_conflicts_with_subcommands = true)]
 struct Cli {
+    /// Run the agent daemon in the foreground (normally started on demand)
+    #[arg(short, long)]
+    daemon: bool,
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
@@ -258,7 +262,16 @@ async fn main() -> anyhow::Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
         )
         .init();
-    match Cli::parse().cmd {
+    let cli = Cli::parse();
+    if cli.daemon {
+        return xmcp::daemon::run().await;
+    }
+    let Some(cmd) = cli.cmd else {
+        use clap::CommandFactory;
+        Cli::command().print_help()?;
+        return Ok(());
+    };
+    match cmd {
         Cmd::Serve { project } => {
             let result = xmcp::mcp::serve(&project_root(project)?).await;
             // Exit now: runtime shutdown would otherwise wait on the blocking
