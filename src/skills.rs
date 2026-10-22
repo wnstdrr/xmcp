@@ -175,6 +175,135 @@ pub fn run_command(s: &Skill, interpreters: &[String]) -> Result<Option<String>,
     Ok(Some(format!("{interp} {}", shell_quote(&script))))
 }
 
+/// `skill_write` arguments: a new skill, or a new version of one.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
+pub struct NewSkill {
+    /// lowercase-with-dashes, at most 64 characters
+    pub name: String,
+    /// One line: what it does and when to use it
+    pub description: String,
+    /// Markdown instructions for the agent using it
+    pub instructions: String,
+    /// Optional script, run by the agent with Bash (keep its output short)
+    pub script: Option<String>,
+    /// Script interpreter (default bash; see skills.interpreters)
+    pub interpreter: Option<String>,
+    /// Usage of the script's arguments, e.g. "[base]"
+    pub args: Option<String>,
+}
+
+/// Skill names are directory names: lowercase letters, digits and dashes.
+pub fn check_name(name: &str) -> Result<(), String> {
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if ok {
+        Ok(())
+    } else {
+        Err("skill names are lowercase letters, digits and dashes (at most 64)".into())
+    }
+}
+
+fn script_file(interpreter: &str) -> &'static str {
+    match interpreter {
+        "bash" => "run.sh",
+        "python3" => "run.py",
+        _ => "run",
+    }
+}
+
+fn io_err(e: std::io::Error) -> String {
+    e.to_string()
+}
+
+/// Write `new` as a draft in `.drafts/<name>`, replacing an earlier draft by
+/// the same author. It can't be used until approved.
+pub fn write_draft(
+    dir: &Path,
+    new: &NewSkill,
+    author: Option<&str>,
+    interpreters: &[String],
+) -> Result<Skill, String> {
+    check_name(&new.name)?;
+    if new.description.trim().is_empty() || new.instructions.trim().is_empty() {
+        return Err("description and instructions are required".into());
+    }
+    let run = match &new.script {
+        Some(_) => {
+            let interp = new.interpreter.as_deref().unwrap_or("bash");
+            if !interpreters.iter().any(|i| i == interp) {
+                return Err(format!(
+                    "interpreter {interp} is not allowed (skills.interpreters)"
+                ));
+            }
+            Some((interp, script_file(interp)))
+        }
+        None => None,
+    };
+    let target = dir.join(DRAFTS).join(&new.name);
+    if let Ok(text) = std::fs::read_to_string(target.join("SKILL.md"))
+        && let Ok(old) = parse(&text, &target, true)
+        && old.author.as_deref() != author
+    {
+        let by = old.author.as_deref().unwrap_or("the user");
+        return Err(format!(
+            "a draft of {} by {by} is waiting for approval",
+            new.name
+        ));
+    }
+    if target.exists() {
+        std::fs::remove_dir_all(&target).map_err(io_err)?;
+    }
+    std::fs::create_dir_all(&target).map_err(io_err)?;
+    if let (Some((_, file)), Some(script)) = (run, &new.script) {
+        std::fs::write(target.join(file), script).map_err(io_err)?;
+    }
+    let mut instructions = new.instructions.trim_end().to_string();
+    instructions.push('\n');
+    let skill = Skill {
+        name: new.name.clone(),
+        description: new.description.trim().to_string(),
+        instructions,
+        run: run.map(|(i, f)| format!("{i} {f}")),
+        args: new.args.clone().filter(|a| !a.trim().is_empty()),
+        author: author.map(String::from),
+        draft: true,
+        dir: target.clone(),
+    };
+    std::fs::write(target.join("SKILL.md"), render(&skill)).map_err(io_err)?;
+    Ok(skill)
+}
+
+/// Make the draft `name` the skill `name`, replacing an approved version.
+pub fn approve(dir: &Path, name: &str) -> Result<Skill, String> {
+    check_name(name)?;
+    let draft = dir.join(DRAFTS).join(name);
+    if !draft.is_dir() {
+        return Err(format!("no draft named {name}"));
+    }
+    let live = dir.join(name);
+    if live.exists() {
+        std::fs::remove_dir_all(&live).map_err(io_err)?;
+    }
+    std::fs::rename(&draft, &live).map_err(io_err)?;
+    let text = std::fs::read_to_string(live.join("SKILL.md")).map_err(io_err)?;
+    parse(&text, &live, false)
+}
+
+/// Throw the draft `name` away.
+pub fn reject(dir: &Path, name: &str) -> Result<(), String> {
+    check_name(name)?;
+    let draft = dir.join(DRAFTS).join(name);
+    if !draft.is_dir() {
+        return Err(format!("no draft named {name}"));
+    }
+    std::fs::remove_dir_all(draft).map_err(io_err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,6 +376,77 @@ mod tests {
         assert_eq!(names(Some("run")), ["run-tests", "lint"]); // a name match ranks first
         assert_eq!(names(Some("tests suite")), ["run-tests"]);
         assert_eq!(names(None), ["lint", "run-tests"]);
+    }
+
+    fn new(name: &str) -> NewSkill {
+        NewSkill {
+            name: name.into(),
+            description: "d".into(),
+            instructions: "do it".into(),
+            script: Some("echo hi".into()),
+            interpreter: None,
+            args: None,
+        }
+    }
+
+    fn interp() -> Vec<String> {
+        vec!["bash".into(), "python3".into()]
+    }
+
+    #[test]
+    fn names_are_validated_before_disk() {
+        let d = tempfile::tempdir().unwrap();
+        let long = "a".repeat(65);
+        for bad in ["../x", "a/b", ".drafts", "Foo", "", long.as_str(), "-x"] {
+            assert!(
+                write_draft(d.path(), &new(bad), None, &interp()).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
+        assert!(check_name("run-tests-2").is_ok());
+    }
+
+    #[test]
+    fn draft_update_replaces_only_on_approval() {
+        let d = tempfile::tempdir().unwrap();
+        write_draft(d.path(), &new("greet"), Some("@aaaaaa"), &interp()).unwrap();
+        let s = approve(d.path(), "greet").unwrap();
+        assert!(!s.draft && s.dir.join("run.sh").exists());
+        let mut v2 = new("greet");
+        v2.script = Some("print('hi')".into());
+        v2.interpreter = Some("python3".into());
+        write_draft(d.path(), &v2, Some("@bbbbbb"), &interp()).unwrap();
+        let (skills, _) = load(d.path());
+        assert_eq!(skills.iter().filter(|s| s.name == "greet").count(), 2); // approved + draft
+        assert_eq!(
+            skills.iter().find(|s| !s.draft).unwrap().run.as_deref(),
+            Some("bash run.sh")
+        ); // old still live
+        // someone else's pending draft blocks a third author
+        assert!(
+            write_draft(d.path(), &new("greet"), Some("@cccccc"), &interp())
+                .unwrap_err()
+                .contains("waiting for approval")
+        );
+        let s = approve(d.path(), "greet").unwrap();
+        assert_eq!(s.run.as_deref(), Some("python3 run.py"));
+        assert!(!s.dir.join("run.sh").exists());
+    }
+
+    #[test]
+    fn reject_removes_the_draft_and_unknown_interpreter_fails() {
+        let d = tempfile::tempdir().unwrap();
+        write_draft(d.path(), &new("x"), None, &interp()).unwrap();
+        reject(d.path(), "x").unwrap();
+        assert_eq!(reject(d.path(), "x").unwrap_err(), "no draft named x");
+        let mut r = new("y");
+        r.interpreter = Some("ruby".into());
+        assert!(
+            write_draft(d.path(), &r, None, &interp())
+                .unwrap_err()
+                .contains("ruby is not allowed")
+        );
     }
 
     #[test]
