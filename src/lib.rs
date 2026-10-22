@@ -1,4 +1,5 @@
 pub mod config;
+pub mod git;
 pub mod hook;
 pub mod hooks_config;
 pub mod inject;

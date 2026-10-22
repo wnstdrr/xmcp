@@ -7333,6 +7333,7 @@ dependencies = [
  "clap",
  "criterion",
  "libc",
+ "regex",
  "rmcp",
  "rusqlite",
  "schemars",
