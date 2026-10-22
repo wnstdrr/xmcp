@@ -9,12 +9,14 @@ edition = "2024"
 [features]
 default = ["mcp"]
 # The `xmcp` binary: MCP server and CLI. Off for library users.
-mcp = ["dep:clap", "dep:rmcp", "dep:schemars", "dep:tokio", "dep:tracing", "dep:tracing-subscriber"]
+mcp = ["dep:clap", "dep:crossterm", "dep:ratatui", "dep:rmcp", "dep:schemars", "dep:tokio", "dep:tracing", "dep:tracing-subscriber"]
 
 [dependencies]
 anyhow = "1"
 clap = { version = "4.6", features = ["derive"], optional = true }
+crossterm = { version = "0.29", optional = true }
 libc = "0.2"
+ratatui = { version = "0.30", optional = true }
 regex = "1"
 rmcp = { version = "3.5.1", features = ["server", "transport-io", "macros"], optional = true }
 rusqlite = { version = "0.40", features = ["bundled"] }

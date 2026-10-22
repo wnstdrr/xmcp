@@ -69,6 +69,15 @@ enum Cmd {
         #[arg(short, long, requires = "deny")]
         message: Option<String>,
     },
+    /// Terminal dashboard: agents, conversations, messages and what needs you
+    Tui {
+        /// Only this project (default: every project)
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+        /// Print the feed to stdout instead of drawing (reads commands on stdin)
+        #[arg(short = 'H', long)]
+        headless: bool,
+    },
     /// Show agents (Claude Code sessions) and their status
     Agents {
         /// List agents (the default)
@@ -367,6 +376,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::Hooks { action } => hooks(action),
         Cmd::Say { project, text } => say(project, text),
+        Cmd::Tui { project, headless } => xmcp::tui::run(project, headless),
         // Listing is the default; `-l` names it explicitly.
         Cmd::Approvals {
             list: _,

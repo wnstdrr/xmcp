@@ -202,3 +202,16 @@ fn view_subcommand_is_gone_and_help_mentions_no_viewer() {
         "{help}"
     );
 }
+
+#[test]
+fn tui_help_lists_its_flags() {
+    let out = Command::new(env!("CARGO_BIN_EXE_xmcp"))
+        .args(["tui", "--help"])
+        .output()
+        .unwrap();
+    let s = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        s.contains("-H, --headless") && s.contains("-p, --project"),
+        "{s}"
+    );
+}
