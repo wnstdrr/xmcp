@@ -9,13 +9,36 @@ use rmcp::{
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Duration;
-use xmcp::store::{EventKind, Store};
+use xmcp::store::{AgentStatus, EventKind, Store};
 
 type Client = RunningService<RoleClient, ClientConfig>;
 
 async fn connect(root: &Path, name: &str) -> Client {
+    connect_env(root, &root.join(".xmcp/global.db"), name, &[]).await
+}
+
+/// Spawn `xmcp serve` with its own global DB and no inherited Claude Code identity;
+/// `env` is applied last (`None` removes the variable).
+async fn connect_env(
+    root: &Path,
+    global: &Path,
+    name: &str,
+    env: &[(&str, Option<&str>)],
+) -> Client {
     let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_xmcp")).configure(|c| {
-        c.arg("serve").arg("--project").arg(root);
+        c.arg("serve")
+            .arg("--project")
+            .arg(root)
+            .env("XMCP_GLOBAL_DB", global)
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("CLAUDE_PID")
+            .env_remove("XMCP_GLOBAL");
+        for (k, v) in env {
+            match v {
+                Some(v) => c.env(k, v),
+                None => c.env_remove(k),
+            };
+        }
     });
     let transport = TokioChildProcess::new(cmd).unwrap();
     let info = ClientConfig::new(
@@ -23,6 +46,15 @@ async fn connect(root: &Path, name: &str) -> Client {
         Implementation::new(name, "0.0.0"),
     );
     info.serve(transport).await.unwrap()
+}
+
+/// A tempdir with an empty project at `proj` and the global DB at `global.db`.
+fn proj_dir() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let g = dir.path().join("global.db");
+    (dir, proj, g)
 }
 
 async fn call(c: &Client, tool: &'static str, args: Value) -> CallToolResult {
@@ -63,7 +95,14 @@ async fn tools_roundtrip_and_log_events() {
         .into_iter()
         .map(|t| t.name.to_string())
         .collect();
-    for n in ["memory_write", "memory_get", "memory_list", "memory_search"] {
+    for n in [
+        "memory_write",
+        "memory_get",
+        "memory_list",
+        "memory_search",
+        "agent_list",
+        "agent_status",
+    ] {
         assert!(names.contains(&n.to_string()), "missing {n}");
     }
 
@@ -230,6 +269,7 @@ fn raw_initialized(root: &Path) -> (std::process::Child, std::process::ChildStdi
         .arg("serve")
         .arg("--project")
         .arg(root)
+        .env("XMCP_GLOBAL_DB", root.join(".xmcp/global.db"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -321,6 +361,7 @@ fn handshakeless_client_is_registered_from_request_meta() {
         .arg("serve")
         .arg("--project")
         .arg(dir.path())
+        .env("XMCP_GLOBAL_DB", dir.path().join(".xmcp/global.db"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -361,4 +402,127 @@ fn handshakeless_client_is_registered_from_request_meta() {
     let agent = evs[0].agent_id.expect("connect has an agent");
     assert!(evs.iter().all(|e| e.agent_id == Some(agent)), "{evs:?}");
     assert_eq!(s.agent(agent).unwrap().unwrap().name, "claude-code");
+}
+
+#[tokio::test]
+async fn agent_tools_know_who_they_are() {
+    let (_d, proj, g) = proj_dir();
+    let c = connect_env(
+        &proj,
+        &g,
+        "a",
+        &[("CLAUDE_CODE_SESSION_ID", Some("abcdef12-0000"))],
+    )
+    .await;
+    let l = json_of(&call(&c, "agent_list", json!({})).await);
+    assert_eq!(l["you"], "abcdef");
+    assert_eq!(l["agents"][0]["status"], "working");
+    let m = json_of(
+        &call(
+            &c,
+            "agent_status",
+            json!({"status": "blocked", "reason": "need @x"}),
+        )
+        .await,
+    );
+    assert_eq!(
+        (m["status"].as_str(), m["status_reason"].as_str()),
+        (Some("blocked"), Some("need @x"))
+    );
+    let bad = call(&c, "agent_status", json!({"status": "done"})).await;
+    assert_eq!(bad.is_error, Some(true));
+}
+
+#[tokio::test]
+async fn symlinked_project_path_is_one_project() {
+    let (dir, proj, g) = proj_dir();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&proj, &link).unwrap();
+    let a = connect_env(
+        &proj,
+        &g,
+        "a",
+        &[("CLAUDE_CODE_SESSION_ID", Some("aaaaaa11"))],
+    )
+    .await;
+    let b = connect_env(
+        &link,
+        &g,
+        "b",
+        &[("CLAUDE_CODE_SESSION_ID", Some("bbbbbb11"))],
+    )
+    .await;
+    json_of(&call(&a, "agent_list", json!({})).await);
+    let l = json_of(&call(&b, "agent_list", json!({})).await);
+    assert_eq!(l["agents"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn after_clear_serve_follows_the_new_session() {
+    let (_d, proj, g) = proj_dir();
+    // the test process is serve's parent, so it plays `claude`
+    let me = std::process::id() as i64;
+    {
+        let mut s = Store::open_path(&g).unwrap();
+        s.crew_ensure("old11111", proj.to_str().unwrap(), Some(me))
+            .unwrap();
+        s.crew_set_status("old11111", AgentStatus::Ended, None)
+            .unwrap();
+        s.crew_ensure("new22222", proj.to_str().unwrap(), Some(me))
+            .unwrap();
+    }
+    let c = connect_env(
+        &proj,
+        &g,
+        "a",
+        &[("CLAUDE_CODE_SESSION_ID", Some("old11111"))],
+    )
+    .await;
+    assert_eq!(
+        json_of(&call(&c, "agent_list", json!({})).await)["you"],
+        "new222"
+    );
+}
+
+#[tokio::test]
+async fn without_claude_session_agent_tools_error_but_memory_works() {
+    let (_d, proj, g) = proj_dir();
+    let c = connect_env(&proj, &g, "codex", &[]).await;
+    let r = call(&c, "agent_status", json!({"status": "working"})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("CLAUDE_CODE_SESSION_ID"), "{}", text(&r));
+    json_of(
+        &call(
+            &c,
+            "memory_write",
+            json!({"kind": "note", "title": "t", "body": "b"}),
+        )
+        .await,
+    );
+}
+
+#[tokio::test]
+async fn global_off_agent_tools_error_but_memory_works() {
+    let (_d, proj, g) = proj_dir();
+    let c = connect_env(
+        &proj,
+        &g,
+        "a",
+        &[
+            ("XMCP_GLOBAL", Some("0")),
+            ("CLAUDE_CODE_SESSION_ID", Some("aaaaaa11")),
+        ],
+    )
+    .await;
+    let r = call(&c, "agent_list", json!({})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("XMCP_GLOBAL=0"), "{}", text(&r));
+    json_of(
+        &call(
+            &c,
+            "memory_write",
+            json!({"kind": "note", "title": "t", "body": "b"}),
+        )
+        .await,
+    );
 }

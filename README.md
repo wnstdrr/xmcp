@@ -214,6 +214,19 @@ world**. While the window has focus, the viewer's keys and pan/zoom are off.
 | `memory_get` | `id` | the full entry |
 | `memory_list` | `kind?`, `tag?`, `limit?` (default 20, max 200) | entries without bodies, newest first |
 | `memory_search` | `query`, `limit?` (default 10, max 50) | hits with a snippet, best first; every word must match |
+| `agent_list` | `project?` (default this project, `all` for every project), `status?` | `{"you": handle, "agents": [...]}`; running agents unless `status` is given |
+| `agent_status` | `status` (`blocked`\|`waiting`\|`working`), `reason?` | your updated agent |
+
+### Agents
+
+Every Claude Code session is an agent, addressed as `@<handle>`: the first six
+letters and digits of its session id (longer if two would collide). Its status
+is one of `starting`, `working`, `waiting` (on you), `needs_approval`,
+`blocked` (with a reason), `idle`, `done`, `failed` or `ended`; hooks keep it
+current and `agent_status` lets an agent mark itself blocked. Agents live in
+`~/.xmcp/global.db`, so the agent tools need Claude Code (`xmcp serve` reads
+`CLAUDE_CODE_SESSION_ID`), and the global DB on (not `XMCP_GLOBAL=0`). Install
+the hooks (`xmcp hooks install`) for live statuses.
 
 Bad input (unknown kind, unknown id, blank query) returns a tool error with a
 message. It does not break the session.

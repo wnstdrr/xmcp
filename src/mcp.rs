@@ -1,4 +1,6 @@
-use crate::store::{ListFilter, Store, StoreError, WriteMemory};
+use crate::store::{
+    AgentStatus, CrewFilter, CrewMember, ListFilter, Store, StoreError, WriteMemory,
+};
 use rmcp::{
     ErrorData as McpError, Peer, RoleServer, ServerHandler, ServiceExt,
     handler::server::{common::schema_for_input, router::tool::ToolRouter},
@@ -27,6 +29,26 @@ pub struct SearchArgs {
     pub limit: Option<u32>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AgentListArgs {
+    /// Project root (default: this project; "all" = every project)
+    pub project: Option<String>,
+    /// Only agents with this status (default: running agents)
+    pub status: Option<AgentStatus>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AgentStatusArgs {
+    /// blocked, waiting or working
+    pub status: AgentStatus,
+    /// Why (shown to other agents and to you); give one for blocked
+    pub reason: Option<String>,
+}
+
+const GLOBAL_OFF: &str =
+    "agent tools need the global DB (~/.xmcp/global.db); XMCP_GLOBAL=0 turns it off";
+const NO_SESSION: &str = "no Claude Code session: CLAUDE_CODE_SESSION_ID is unset and no hook has reported this claude process";
+
 /// Input schema for a tool taking `T`.
 fn schema<T: JsonSchema + 'static>() -> Arc<JsonObject> {
     schema_for_input::<T>().expect("tool input schema")
@@ -42,6 +64,12 @@ fn parse<T: DeserializeOwned>(args: JsonObject) -> Result<T, StoreError> {
 #[derive(Clone)]
 pub struct XmcpServer {
     store: Arc<Mutex<Store>>,
+    /// `~/.xmcp/global.db`, for agents; `None` when off or unopenable.
+    global: Option<Arc<Mutex<Store>>>,
+    /// Project key: the canonical project root.
+    project: String,
+    /// `CLAUDE_CODE_SESSION_ID` at startup.
+    session: Option<String>,
     agent: Arc<OnceLock<i64>>,
     tool_router: ToolRouter<Self>,
 }
@@ -63,16 +91,49 @@ fn to_result<T: Serialize>(r: Result<T, StoreError>) -> Result<CallToolResult, M
 
 #[tool_router(router = tool_router)]
 impl XmcpServer {
-    pub fn new(store: Store) -> Self {
+    pub fn new(store: Store, global: Option<Store>, root: &Path) -> Self {
         Self {
             store: Arc::new(Mutex::new(store)),
+            global: global.map(|g| Arc::new(Mutex::new(g))),
+            project: crate::root::canonical(root).to_string_lossy().into_owned(),
+            session: std::env::var("CLAUDE_CODE_SESSION_ID")
+                .ok()
+                .filter(|s| !s.is_empty()),
             agent: Arc::new(OnceLock::new()),
-            tool_router: Self::tool_router(),
+            tool_router: Self::tool_router() + Self::agent_router(),
         }
     }
 
     fn store(&self) -> MutexGuard<'_, Store> {
         self.store.lock().unwrap()
+    }
+
+    fn global(&self) -> Result<MutexGuard<'_, Store>, StoreError> {
+        let g = self
+            .global
+            .as_ref()
+            .ok_or_else(|| StoreError::Invalid(GLOBAL_OFF.into()))?;
+        Ok(g.lock().unwrap())
+    }
+
+    /// The agent this server serves: its Claude session, or, once that has
+    /// ended (`/clear`), the newest live session of the same `claude` process.
+    fn me(&self) -> Result<CrewMember, StoreError> {
+        let mut g = self.global()?;
+        let pid = crate::pid::claude_pid();
+        let own = match &self.session {
+            Some(id) => match g.crew_get(id)? {
+                Some(m) if !m.status.is_live() => Some(m),
+                _ => return g.crew_ensure(id, &self.project, pid),
+            },
+            None => None,
+        };
+        if let Some(pid) = pid
+            && let Some(m) = g.crew_by_claude_pid(pid)?
+        {
+            return Ok(m);
+        }
+        own.ok_or_else(|| StoreError::Invalid(NO_SESSION.into()))
     }
 
     fn agent_id(&self) -> Option<i64> {
@@ -181,6 +242,57 @@ impl XmcpServer {
     }
 }
 
+#[tool_router(router = agent_router, vis = "pub(crate)")]
+impl XmcpServer {
+    #[tool(
+        description = "List agents (Claude sessions) in this project: handle, status, reason, task. \"you\" is your own handle.",
+        input_schema = schema::<AgentListArgs>()
+    )]
+    async fn agent_list(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        let r = parse::<AgentListArgs>(args).and_then(|a| {
+            let you = self.me().ok().map(|m| m.handle);
+            let project = match a.project.as_deref() {
+                Some("all") => None,
+                Some(p) => Some(
+                    crate::root::canonical(Path::new(p))
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                None => Some(self.project.clone()),
+            };
+            let f = CrewFilter {
+                project,
+                status: a.status,
+                all: false,
+            };
+            let agents = self.global()?.crew_list(&f)?;
+            Ok(serde_json::json!({ "you": you, "agents": agents }))
+        });
+        to_result(r)
+    }
+
+    #[tool(
+        description = "Set your own status: blocked (give a reason), waiting, or working.",
+        input_schema = schema::<AgentStatusArgs>()
+    )]
+    async fn agent_status(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        let r = parse::<AgentStatusArgs>(args).and_then(|a| {
+            if !matches!(
+                a.status,
+                AgentStatus::Blocked | AgentStatus::Waiting | AgentStatus::Working
+            ) {
+                return Err(StoreError::Invalid(
+                    "agents can set status to blocked, waiting or working".into(),
+                ));
+            }
+            let me = self.me()?;
+            self.global()?
+                .crew_set_status(&me.session_id, a.status, a.reason.as_deref())
+        });
+        to_result(r)
+    }
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for XmcpServer {
     fn get_info(&self) -> ServerConfig {
@@ -203,7 +315,12 @@ impl ServerHandler for XmcpServer {
 /// The agent's disconnect is recorded on every exit path.
 pub async fn serve(root: &Path) -> anyhow::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
-    let server = XmcpServer::new(Store::open(root)?);
+    let global = crate::root::global_db_from_env().and_then(|p| {
+        Store::open_path(&p)
+            .inspect_err(|e| tracing::warn!("global DB {}: {e}", p.display()))
+            .ok()
+    });
+    let server = XmcpServer::new(Store::open(root)?, global, root);
     let handle = server.clone();
     let (mut term, mut hup) = (
         signal(SignalKind::terminate())?,
