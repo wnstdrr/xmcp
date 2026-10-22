@@ -89,6 +89,7 @@ pub async fn run() -> anyhow::Result<()> {
             }
             _ = tick.tick() => {
                 agents::close_finished(&shared).await;
+                agents::wake_idle(&shared).await;
                 if idle_long_enough(&shared).await {
                     break;
                 }

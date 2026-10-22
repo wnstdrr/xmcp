@@ -300,3 +300,24 @@ fn done_and_idle_agents_are_closed_and_shutdown_ends_children() {
     daemon_term(&mut daemon); // daemon_shutdown_ends_children
     assert_eq!(status(&d, &c), "ended");
 }
+
+#[test]
+fn direct_message_wakes_an_idle_agent() {
+    let d = tempfile::tempdir().unwrap();
+    let mut daemon = start_daemon(&d);
+    let h = spawn_handle(&d, "first");
+    wait_for(|| status(&d, &h) == "idle");
+    let project = crew(&d, &h).project;
+    let mut g = store(&d);
+    g.msg_send(&project, None, Some(&h), "please rebase")
+        .unwrap();
+    g.msg_send(&project, None, None, "fyi broadcast").unwrap();
+    wait_for(|| {
+        events(&d)
+            .iter()
+            .any(|e| e.0 == "assistant" && e.1.contains("please rebase"))
+    });
+    assert!(!events(&d).iter().any(|e| e.1.contains("fyi broadcast"))); // broadcasts don't wake
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+}

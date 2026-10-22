@@ -9,6 +9,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc};
 
+/// A running agent's session id and process.
+type ProcRef = (String, Arc<Mutex<AgentProc>>);
+
 /// How long a new agent has to say `init`.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -350,9 +353,49 @@ pub(super) async fn close_finished(shared: &Shared) {
     }
 }
 
+/// Send idle agents their unread direct messages (and broadcasts, with
+/// `messages.broadcast_wakes`) as a new turn. Marked read first, so the
+/// agent's own prompt hook doesn't deliver them again.
+pub(super) async fn wake_idle(shared: &Shared) {
+    let Ok(mut g) = global() else {
+        return;
+    };
+    let (cfg, idle): (crate::config::Config, Vec<ProcRef>) = {
+        let d = shared.lock().await;
+        let idle = d
+            .children
+            .iter()
+            .filter(|(_, r)| r.idle_since.is_some() && !r.closed)
+            .map(|(s, r)| (s.clone(), r.proc.clone()))
+            .collect();
+        (d.cfg.clone(), idle)
+    };
+    for (session, proc) in idle {
+        let Ok(unread) = g.msg_unread(&session, 50) else {
+            continue;
+        };
+        let wake: Vec<_> = unread
+            .into_iter()
+            .filter(|m| cfg.messages.broadcast_wakes || m.recipient.is_some())
+            .collect();
+        let Some((text, ids)) = crate::inject::render(&wake, cfg.messages.inject_max_chars) else {
+            continue;
+        };
+        if g.msg_mark_read(&session, &ids).is_err() {
+            continue;
+        }
+        if proc.lock().await.send(&text).await.is_ok() {
+            let _ = g.agent_event(&session, "you", &text);
+            if let Some(r) = shared.lock().await.children.get_mut(&session) {
+                r.idle_since = None;
+            }
+        }
+    }
+}
+
 /// Kill every agent and mark the running ones ended.
 pub(super) async fn shutdown(shared: &Shared) {
-    let children: Vec<(String, Arc<Mutex<AgentProc>>)> = {
+    let children: Vec<ProcRef> = {
         let mut d = shared.lock().await;
         d.shutting_down = true;
         d.children
