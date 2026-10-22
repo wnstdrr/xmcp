@@ -1,4 +1,4 @@
-/// One line, at most `max` chars, with `...` when cut (ASCII: the viewer font lacks `…`).
+/// One line, at most `max` chars, with `...` when cut (ASCII `...`).
 pub fn truncate(s: &str, max: usize) -> String {
     let line = s
         .lines()

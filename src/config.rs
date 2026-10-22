@@ -125,7 +125,7 @@ impl Default for Skills {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Daemon {
-    /// Exit after this long with no agents and no viewer.
+    /// Exit after this long with no agents and no requests.
     pub idle_exit_secs: u64,
 }
 

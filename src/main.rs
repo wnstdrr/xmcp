@@ -97,8 +97,6 @@ enum Cmd {
         #[command(subcommand)]
         action: HooksAction,
     },
-    /// How to get the graphical viewer (xmcp-view)
-    View,
 }
 
 #[derive(Subcommand)]
@@ -404,11 +402,5 @@ async fn main() -> anyhow::Result<()> {
             (_, Some(handle)) => kill_agent(handle).await,
             _ => agents(project, all),
         },
-        Cmd::View => {
-            println!("The graphical viewer is a separate binary:");
-            println!("  cargo install --path view   # from the xmcp repo");
-            println!("  xmcp-view [--project DIR]");
-            Ok(())
-        }
     }
 }

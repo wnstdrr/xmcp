@@ -137,7 +137,7 @@ pub fn action_summary(tool: &str, input: &Value, cwd: &str) -> String {
 }
 
 /// Parse one hook payload. A tool call to an xmcp memory tool yields a second
-/// update (`Write`/`Read`) that drives the gliders. Bad input yields nothing.
+/// update (`Write`/`Read`) that records xmcp memory activity. Bad input yields nothing.
 pub fn parse(json: &str, hide_prompts: bool) -> Vec<SessionUpdate> {
     let Ok(h) = serde_json::from_str::<HookInput>(json) else {
         return vec![];
@@ -376,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn xmcp_memory_tools_add_glider_events() {
+    fn xmcp_memory_tools_add_memory_events() {
         let l = parse(&fixture("PreToolUse-mcp__xmcp__memory_list"), false);
         assert_eq!(kinds(&l), vec![SessionKind::Tool, SessionKind::Read]);
         assert_eq!(l[0].text.as_deref(), Some("xmcp memory_list"));

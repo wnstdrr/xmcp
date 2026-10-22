@@ -198,7 +198,7 @@ impl Store {
             })?)
     }
 
-    /// Memories created by hook-observed writes (the global nucleus size).
+    /// Memories created by hook-observed writes.
     pub fn created_session_writes(&self) -> Result<i64> {
         Ok(self.conn.query_row(
             "SELECT COUNT(*) FROM session_events WHERE kind = ?1 AND created = 1",
