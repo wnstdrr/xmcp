@@ -29,10 +29,12 @@ macro_rules! str_enum {
     };
 }
 
+mod crew;
 mod events;
 mod memory;
 mod sessions;
 
+pub use crew::{AgentStatus, CrewFilter, CrewMember};
 pub use events::{Agent, Event, EventDetail, EventKind};
 pub use memory::{ListFilter, Memory, MemoryKind, MemorySummary, SearchHit, WriteMemory};
 pub use sessions::{Session, SessionEvent, SessionKind, SessionState, SessionUpdate};
@@ -47,6 +49,8 @@ pub enum StoreError {
     Invalid(String),
     #[error("memory {0} not found")]
     NotFound(i64),
+    #[error("no agent {0}")]
+    UnknownAgent(String),
     #[error("database error: {0}")]
     Sql(#[from] rusqlite::Error),
     #[error("io error: {0}")]
@@ -62,6 +66,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("v1.sql"),
     include_str!("v2.sql"),
     include_str!("v3.sql"),
+    include_str!("v4.sql"),
 ];
 
 fn is_busy(e: &rusqlite::Error) -> bool {
