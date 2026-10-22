@@ -32,11 +32,13 @@ macro_rules! str_enum {
 mod crew;
 mod events;
 mod memory;
+mod messages;
 mod sessions;
 
 pub use crew::{AgentStatus, CrewFilter, CrewMember};
 pub use events::{Agent, Event, EventDetail, EventKind};
 pub use memory::{ListFilter, Memory, MemoryKind, MemorySummary, SearchHit, WriteMemory};
+pub use messages::Message;
 pub use sessions::{Session, SessionEvent, SessionKind, SessionState, SessionUpdate};
 
 use rusqlite::{Connection, TransactionBehavior};
@@ -67,6 +69,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("v2.sql"),
     include_str!("v3.sql"),
     include_str!("v4.sql"),
+    include_str!("v5.sql"),
 ];
 
 fn is_busy(e: &rusqlite::Error) -> bool {
