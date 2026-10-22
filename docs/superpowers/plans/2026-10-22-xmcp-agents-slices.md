@@ -8,7 +8,7 @@ Six slices, built in order. Each one ships working, tested software. Each slice 
 | # | Slice | Delivers | Depends on |
 |---|---|---|---|
 | 1 | **Identity** | `crew` table (one row per Claude session, handle `@452hj3`, statuses); hooks keep it current; `xmcp serve` knows its own session; `agent_list` / `agent_status` tools; short+long CLI flags; `xmcp agents -l` | — |
-| 2 | **Messaging & memory scopes** | `~/.xmcp/config.toml` (`xmcp::config`); `messages` + reads; `msg_send` / `msg_inbox`; hook injection (`UserPromptSubmit`, new `PostToolUse`) as `additionalContext`; private memory + `handoff` kind; `xmcp say` | 1 |
+| 2 | **Messaging & memory scopes** | `~/.xmcp/config.toml` (`xmcp::config`); `messages` + reads; `msg_send` / `msg_inbox`; hook injection on `UserPromptSubmit` only, as `additionalContext`; private memory + `handoff` kind; `xmcp say` | 1 |
 | 3 | **Locks & commits** | `locks` table + `lock_*` tools; `PreToolUse` auto-lock / deny → `blocked`; `git push` denial for spawned agents; `agent_finish` (commit only locked paths, `<TICKET> <Title>`, no trailers, summary DM to parent) | 1, 2 |
 | 4 | **Skills** | `~/.xmcp/skills/` files + DB index + FTS; `skill_list` / `skill_get` / `skill_write` / `skill_export`; `xmcp skills -l/-a/-r/-e/-s`; shipped skills | 1, 2 (draft announcement) |
 | 5 | **Stream lib + daemon** | `xmcp::claude` stream-json library; `xmcp -d/--daemon` (socket, pidfile, idle exit); `agent_spawn` with caps/depth; spawned agent lifecycle (idle stay-alive, idle close, done reap); `approve` permission-prompt tool; idle wake on DM; `xmcp agents -s/-k` | 1–4 |

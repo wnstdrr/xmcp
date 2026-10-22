@@ -4,7 +4,7 @@
 
 **Goal:**
 - Agents can broadcast to their project and send direct messages.
-- Unread messages show up in Claude's context through hooks: at session start, on each prompt, and after each tool call.
+- Unread messages show up in Claude's context through the hook when you submit a prompt.
 - Memories can be private to their author.
 - Handoff notes go to a named agent and stay for future agents.
 - Settings live in `~/.xmcp/config.toml`.
@@ -15,7 +15,7 @@
 - **Memory visibility:** `xmcp serve` computes an `Access` (its own session id, plus the other agents still running in the project) and passes it to every memory call.
 - **Hook delivery:**
   - The hook writes stdout **only** to inject context, as JSON `hookSpecificOutput.additionalContext`.
-  - That happens on `SessionStart`, `UserPromptSubmit` and the new `PostToolUse`.
+  - That happens only on `UserPromptSubmit`; to save tokens there is no `SessionStart` intro and no `PostToolUse` delivery.
   - Delivered messages are marked read.
 - **CLI:** `xmcp say` sends as you (sender `NULL`).
 
@@ -27,14 +27,14 @@
 
 - Commits: conventional style (`feat: …`), **no `Co-Authored-By` or any other trailer**, local only, never push.
 - `xmcp hook` never fails and stays within its 2 s budget.
-  - It writes stdout only as one JSON object `{"hookSpecificOutput":{"hookEventName":"<event>","additionalContext":"<text>"}}`, on `SessionStart`, `UserPromptSubmit` or `PostToolUse`, and only when there is something to deliver. On every other path, stdout stays empty.
+  - It writes stdout only as one JSON object `{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"<text>"}}`, on `UserPromptSubmit`, and only when there are unread messages. On every other path, stdout stays empty.
 - Injected text is at most `messages.inject_max_chars` characters (default 4000).
 - Broadcasts reach every agent of the same project (the same `crew.project` key) except the sender. Agents only get broadcasts sent at or after their `crew.started_at`.
 - Direct messages are addressed by handle (`@abc123`, with or without `@`). The user is the sender when `sender` is `NULL`, shown as `user`.
 - `memory_write` defaults to scope `project`.
   - **Private memory:** readable by its owner. Once the owner is no longer live (`done`, `failed`, `ended`, or unknown to the global DB), any agent in the project can read it.
   - Without an agent identity, only project-scope memories are visible.
-- Handoff notes have kind `handoff` and are always project scope, with an optional recipient handle. Writing one with a recipient also sends that agent a direct message.
+- Handoff notes have kind `handoff` and are always project scope, with an optional recipient handle. Writing one with a recipient also sends that agent a direct message. Future agents find the others with `memory_list kind=handoff`.
 - Config path: `$XMCP_CONFIG`, else `~/.xmcp/config.toml`. A missing file gives defaults; a bad file gives defaults plus a warning.
 - Tests never touch the real `~/.xmcp`. Spawned `xmcp` processes get `XMCP_GLOBAL_DB` and `XMCP_CONFIG` in a tempdir, and have `CLAUDE_CODE_SESSION_ID`, `CLAUDE_PID` and `XMCP_PROJECT` removed unless set on purpose.
 
@@ -254,7 +254,6 @@ git commit -m "feat(store): project broadcasts and direct messages with read tra
     - `memory_get(&mut self, agent: Option<i64>, access: &Access, id: i64) -> Result<Memory>`
     - `memory_list(&mut self, agent: Option<i64>, access: &Access, f: &ListFilter) -> Result<Vec<MemorySummary>>`
     - `memory_search(&mut self, agent: Option<i64>, access: &Access, query: &str, limit: Option<u32>) -> Result<Vec<SearchHit>>`
-  - `handoffs_for(&self, handle: &str, limit: u32) -> Result<Vec<Memory>>`: newest handoff notes with no recipient or `recipient = handle`. Read-only, no event.
 - **Write rules:**
   - `owner = access.me` on create.
   - `Private` without `access.me` → `Invalid("private memories need an agent identity (Claude Code and the global DB)")`.
@@ -306,8 +305,8 @@ fn scope_and_handoff_rules() {
     h.kind = MemoryKind::Handoff;
     h.to = Some("bbbbbb".into());
     let id = s.memory_write(None, &who("a", &[]), &h).unwrap();
-    assert_eq!(s.handoffs_for("bbbbbb", 5).unwrap()[0].id, id);
-    assert!(s.handoffs_for("cccccc", 5).unwrap().is_empty());
+    let m = s.memory_get(None, &who("b", &["a"]), id).unwrap();
+    assert_eq!((m.kind, m.recipient.as_deref(), m.owner.as_deref()), (MemoryKind::Handoff, Some("bbbbbb"), Some("a")));
     h.scope = Some(Scope::Private);
     assert!(matches!(s.memory_write(None, &who("a", &[]), &h), Err(StoreError::Invalid(_))));
     let mut n = note("t", "b", &[]);
@@ -462,39 +461,30 @@ git commit -m "feat(mcp): msg_send, msg_inbox; private memory and handoff notes"
 
 ---
 
-### Task 5: Hook delivers messages into context
+### Task 5: Hook delivers messages on each prompt
 
 **Files:**
 - Create: `src/inject.rs` (pure rendering)
-- Modify: `src/lib.rs`, `src/hook.rs`, `src/hooks_config.rs` (tests only, if the event count is asserted), `tests/hook_cli.rs`, `tests/fixtures/hooks/PostToolUse-Bash.json` (new), `README.md` (hooks section)
+- Modify: `src/lib.rs`, `src/hook.rs`, `tests/hook_cli.rs`, `README.md` (hooks section)
 
 **Interfaces:**
-- Consumes: Task 1's `config::load_default`, Task 2's `msg_unread`/`msg_mark_read`, Task 3's `handoffs_for`, and slice 1's `crew_get`/`crew_list`/`project_key`.
+- Consumes: Task 1's `config::load_default`, Task 2's `msg_unread` and `msg_mark_read`.
 - Produces:
-  - `HookEvent.kind` becomes `Option<SessionKind>` (`None` = deliver only, record nothing).
-  - `EVENTS` becomes `[HookEvent; 7]`, adding `HookEvent { name: "PostToolUse", matcher: Some("*"), kind: None }`.
-  - `xmcp hooks install` then registers `PostToolUse` too; no other `hooks_config` change.
-  - `HookEvent` gains `inject: bool`: true for `SessionStart`, `UserPromptSubmit` and `PostToolUse`.
-  - In `src/inject.rs`:
-    - `Intro { handle: String, peers: Vec<(String, AgentStatus, Option<String>)>, handoffs: Vec<(i64, String, Option<String>)> }`. Peers are (handle, status, task); handoffs are (id, title, author handle).
-    - `pub fn render(intro: Option<&Intro>, msgs: &[Message], max_chars: usize) -> Option<(String, Vec<i64>)>`: the text and the ids of the messages included in full (to mark read). Returns `None` when there's no intro and no messages.
+  - `HookEvent` gains `inject: bool`: true only for `UserPromptSubmit`. `EVENTS` keeps its 6 events.
+  - In `src/inject.rs`: `pub fn render(msgs: &[Message], max_chars: usize) -> Option<(String, Vec<i64>)>`, which returns the text and the ids of the messages included in full (to mark read). Returns `None` when `msgs` is empty.
 - **Exact text** (one item per line; `{to}` is `you` for direct messages, `all` for broadcasts; the sender is `@handle`, or `user` when `sender` is `None`):
 
 ```
-xmcp: you are agent @{handle}. Agents here: @{h} ({status}: {task}), …  (or "no other agents")
-Use msg_send to talk to them, msg_inbox for messages, agent_list for status.
-Handoff notes: #{id} "{title}" from @{author}; …            (line only if any)
-Messages:                                                    (line only if any message)
+xmcp messages:
 - @{sender} → {to}: {body}
-… {n} more unread: call msg_inbox                            (only if some didn't fit)
+… {n} more unread: call msg_inbox            (only if some didn't fit)
 ```
 
-  - Messages are added whole while the text stays ≤ `max_chars`. If even the first doesn't fit, it is cut to fit, ending in `…`, and stays unread.
+  - Messages are added whole while the text, footer included, stays ≤ `max_chars`. If even the first doesn't fit, it is cut to fit, ending in `…`, and stays unread.
   - In `hook::run`: after recording, for an `inject` event:
     1. Load the config.
     2. Read `msg_unread(session, 50)` from the global DB.
-    3. On `SessionStart`, build an `Intro` from `crew_get` (own handle), the live `crew_list` of the project (peers, excluding self), and `handoffs_for(handle, 5)` from `<root>/.xmcp/xmcp.db` if that file already exists (never create it).
-    4. `render`, then print the JSON object (Global Constraints), then `msg_mark_read` the ids.
+    3. `render`, then print the JSON object (Global Constraints), then `msg_mark_read` the ids.
   - If anything fails, print nothing.
 
 - [ ] **Step 1: Write the failing tests**
@@ -505,97 +495,87 @@ fn msg(id: i64, from: Option<&str>, to_me: bool, body: &str) -> Message { /* fil
 
 #[test]
 fn render_lists_messages_from_agents_and_user() {
-    let (text, ids) = render(None, &[msg(1, Some("abc123"), false, "hi all"), msg(2, None, true, "do x")], 4000).unwrap();
+    let (text, ids) = render(&[msg(1, Some("abc123"), false, "hi all"), msg(2, None, true, "do x")], 4000).unwrap();
+    assert!(text.starts_with("xmcp messages:\n"), "{text}");
     assert!(text.contains("- @abc123 → all: hi all"), "{text}");
     assert!(text.contains("- user → you: do x"), "{text}");
     assert_eq!(ids, [1, 2]);
-    assert_eq!(render(None, &[], 4000), None);
+    assert_eq!(render(&[], 4000), None);
 }
 
 #[test]
 fn render_respects_budget_and_reports_rest() {
     let long = "x".repeat(300);
     let msgs: Vec<_> = (1..=5).map(|i| msg(i, Some("abc123"), true, &long)).collect();
-    let (text, ids) = render(None, &msgs, 700).unwrap();
+    let (text, ids) = render(&msgs, 700).unwrap();
     assert!(text.chars().count() <= 700);
     assert_eq!(ids, [1, 2]);
     assert!(text.ends_with("3 more unread: call msg_inbox"), "{text}");
-    let (text, ids) = render(None, &msgs[..1], 100).unwrap();
+    let (text, ids) = render(&msgs[..1], 100).unwrap();
     assert!(text.chars().count() <= 100 && text.contains('…'));
     assert!(ids.is_empty());
 }
-
-#[test]
-fn intro_names_self_peers_and_handoffs() {
-    let intro = Intro { handle: "me1234".into(), peers: vec![("abc123".into(), AgentStatus::Working, Some("fix auth".into()))], handoffs: vec![(7, "auth next".into(), Some("abc123".into()))] };
-    let (text, _) = render(Some(&intro), &[], 4000).unwrap();
-    assert!(text.starts_with("xmcp: you are agent @me1234."));
-    assert!(text.contains("@abc123 (working: fix auth)"));
-    assert!(text.contains("#7 \"auth next\" from @abc123"));
-}
 ```
 
-  - In `src/hook.rs`, `every_installed_event_is_parsed` only checks events with `Some(kind)`, and a new test checks that `PostToolUse` parses to no updates.
-  - In `tests/hook_cli.rs`, the fixture `PostToolUse-Bash.json` is a copy of `PreToolUse-Bash.json` with `"hook_event_name": "PostToolUse"` and a `"tool_response": {}` field:
+  - In `tests/hook_cli.rs`, the `hook()` helper sets `XMCP_CONFIG` to a nonexistent path in the tempdir unless the test passes one:
 
 ```rust
 #[test]
-fn hook_delivers_unread_once_as_additional_context() {
+fn hook_delivers_unread_once_on_prompt() {
     let dir = tempfile::tempdir().unwrap();
     let g = dir.path().join("global.db");
-    let cfg = dir.path().join("config.toml");
-    // s-1 exists (SessionStart, cwd /r/proj); another agent broadcasts to /r/proj
-    hook(&g, &fixture("SessionStart"), &[("XMCP_CONFIG", cfg.to_str().unwrap())]);
+    // s-1 exists (cwd /r/proj); another agent broadcasts to its project
+    assert_eq!(hook(&g, &fixture("SessionStart"), &[]).1, "");
     {
         let mut s = Store::open_path(&g).unwrap();
         let key = s.crew_get("s-1").unwrap().unwrap().project;
         s.crew_ensure("other111", &key, None).unwrap();
         s.msg_send(&key, Some("other111"), None, "deploy is frozen").unwrap();
     }
-    let (code, out) = hook(&g, &fixture("PostToolUse-Bash"), &[("XMCP_CONFIG", cfg.to_str().unwrap())]);
+    // tool calls don't deliver
+    assert_eq!(hook(&g, &fixture("PreToolUse-Bash"), &[]).1, "");
+    let (code, out) = hook(&g, &fixture("UserPromptSubmit"), &[]);
     assert_eq!(code, 0);
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
     assert!(v["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("@other1 → all: deploy is frozen"));
     // delivered once
-    assert_eq!(hook(&g, &fixture("PostToolUse-Bash"), &[("XMCP_CONFIG", cfg.to_str().unwrap())]).1, "");
-    // non-inject events stay silent even with unread mail
-    Store::open_path(&g).unwrap().msg_send("/r/proj", None, Some("s1"), "x").ok();
-    assert_eq!(hook(&g, &fixture("Stop"), &[("XMCP_CONFIG", cfg.to_str().unwrap())]).1, "");
+    assert_eq!(hook(&g, &fixture("UserPromptSubmit"), &[]).1, "");
 }
 
 #[test]
-fn session_start_introduces_the_agent() {
+fn hook_honors_inject_budget_from_config() {
     let dir = tempfile::tempdir().unwrap();
     let g = dir.path().join("global.db");
-    let (_, out) = hook(&g, &fixture("SessionStart"), &[]);
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(&cfg, "[messages]\ninject_max_chars = 60\n").unwrap();
+    hook(&g, &fixture("SessionStart"), &[]);
+    Store::open_path(&g).unwrap().msg_send("/r/proj", None, Some("s1"), &"y".repeat(500)).unwrap();
+    let (_, out) = hook(&g, &fixture("UserPromptSubmit"), &[("XMCP_CONFIG", cfg.to_str().unwrap())]);
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert!(v["hookSpecificOutput"]["additionalContext"].as_str().unwrap().starts_with("xmcp: you are agent @s1."));
+    assert!(v["hookSpecificOutput"]["additionalContext"].as_str().unwrap().chars().count() <= 60);
 }
 ```
 
-  - Update `hook_records_a_session_silently`: `SessionStart` now prints the intro, so assert empty stdout only for the other events, and that `SessionStart`'s stdout parses as JSON.
-  - The `hook()` helper sets `XMCP_CONFIG` to a nonexistent tempdir path unless one is passed.
-
 - [ ] **Step 2: Run them and check they fail**
 
-Run: `cargo test -p xmcp --lib inject hook && cargo test -p xmcp --test hook_cli`
-Expected: compile errors (`inject` missing; `kind` is not an `Option`), then hook tests fail on empty stdout.
+Run: `cargo test -p xmcp --lib inject; cargo test -p xmcp --test hook_cli`
+Expected: compile error (`inject` missing), then the hook tests fail on empty stdout.
 
-- [ ] **Step 3: Implement `inject.rs`, the `HookEvent` changes and the delivery in `hook::run`.** Update the module doc comment ("Never writes stdout…") to describe the single exception.
+- [ ] **Step 3: Implement `inject.rs`, `HookEvent.inject` and the delivery in `hook::run`.** Update the module doc comment ("Never writes stdout…") to describe the single exception.
 
 - [ ] **Step 4: Run the tests and check they pass**
 
 Run: `cargo test -p xmcp`
-Expected: all pass, including the `hooks_config` install/upgrade tests (now 7 events).
+Expected: all pass; `hook_records_a_session_silently` still has empty stdout (no unread messages).
 
-- [ ] **Step 5: Update the README hooks section:** `PostToolUse` is registered; hooks deliver unread messages and a session intro into Claude's context; stdout is used only for that; re-run `xmcp hooks install` after upgrading.
+- [ ] **Step 5: Update the README hooks section:** on each prompt, the hook delivers unread messages into Claude's context; stdout is used only for that.
 
 - [ ] **Step 6: Commit**
 
 ```bash
-git add src/inject.rs src/lib.rs src/hook.rs src/hooks_config.rs tests/hook_cli.rs tests/fixtures/hooks/PostToolUse-Bash.json README.md
-git commit -m "feat(hook): deliver messages and a session intro into Claude's context"
+git add src/inject.rs src/lib.rs src/hook.rs tests/hook_cli.rs README.md
+git commit -m "feat(hook): deliver unread messages into context on each prompt"
 ```
 
 ---
@@ -665,11 +645,11 @@ git commit -m "feat(cli): xmcp say messages agents as the user"
 
 - **`handoffs` table → a `memories.recipient` column holding the handle.** Handles never change, and a column avoids a join and a second table in the project DB.
 - **`owner` is set for every memory an identified agent writes,** not just private ones. Handoff notes need their author, and visibility still depends only on `scope`.
-- **`SessionStart` also injects an intro** (own handle, peers, recent handoff notes). Sessions you start yourself get no xmcp preamble otherwise, and the intro is how "notes for future agents" reach them.
+- **Delivery only on `UserPromptSubmit`**, with no `PostToolUse` and no `SessionStart` intro (user decision, to save tokens). Messages that arrive mid-turn wait for the next prompt; spawned agents get woken by the daemon in slice 5. Future agents find handoff notes with `memory_list kind=handoff`.
 
 ## Done when
 
 - `cargo test --workspace` passes.
 - After `cargo install --path .` and `xmcp hooks install`:
-  - Two Claude sessions in one repo can `msg_send`, and each other's messages show up in context on the next prompt or tool call without calling `msg_inbox`.
+  - Two Claude sessions in one repo can `msg_send`, and each other's messages show up in context on the next prompt without calling `msg_inbox`.
   - `xmcp say @<handle> hi` reaches that session.

@@ -272,9 +272,9 @@ handoffs (memory_id PRIMARY KEY REFERENCES memories(id), recipient TEXT NULL)
 
 ## Messaging delivery
 
-- **Agents you start yourself:** the `UserPromptSubmit` and `PostToolUse` hooks print unread messages and handoff notes addressed to the session as `additionalContext`, capped at `messages.inject_max_chars`, then mark them read. These are the only hook paths that write stdout. Everything else stays silent.
+- **Agents you start yourself:** the `UserPromptSubmit` hook prints unread messages (handoff notes arrive as direct messages) as `additionalContext`, capped at `messages.inject_max_chars`, then marks them read. This is the only hook path that writes stdout, and there is no `PostToolUse` delivery or `SessionStart` intro, to save tokens.
 - **Spawned agents:**
-  - Same hooks while a turn runs.
+  - Same hook on each prompt.
   - When idle, the daemon sends a direct message from you, or from another agent, as a new user message, which starts a turn.
   - Broadcasts don't wake idle agents unless `messages.broadcast_wakes = true`.
 - **Dashboard chat:**
@@ -356,7 +356,7 @@ partial = true
 | `xmcp agents -l/--list`, `-s/--spawn "<task>" [-p DIR]`, `-k/--kill <handle>` | |
 | `xmcp say "<@handle> text" [-p DIR]` | chat from the shell |
 | `xmcp skills -l/--list`, `-a/--approve`, `-r/--reject`, `-e/--export <name> [-p DIR]`, `-s/--sync` | |
-| `xmcp hooks install/uninstall` | now also registers `PostToolUse` |
+| `xmcp hooks install/uninstall` | as today |
 
 ## Errors & lifecycle
 
