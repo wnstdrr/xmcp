@@ -223,12 +223,14 @@ xmcp agents -a         # every project, ended agents included
 
 | Tool | Args | Returns |
 |---|---|---|
-| `memory_write` | `kind` (`decision`\|`spec`\|`note`), `title`, `body`, `tags?`, `id?` | `{"id": n}`; creates the entry, or updates it if `id` is given |
+| `memory_write` | `kind` (`decision`\|`spec`\|`note`\|`handoff`), `title`, `body`, `tags?`, `id?`, `scope?` (`project` default\|`private`), `to?` (handoff recipient handle) | `{"id": n}`; creates the entry, or updates it if `id` is given; a handoff with `to` also messages that agent |
 | `memory_get` | `id` | the full entry |
 | `memory_list` | `kind?`, `tag?`, `limit?` (default 20, max 200) | entries without bodies, newest first |
 | `memory_search` | `query`, `limit?` (default 10, max 50) | hits with a snippet, best first; every word must match |
 | `agent_list` | `project?` (default this project, `all` for every project), `status?` | `{"you": handle, "agents": [...]}`; running agents unless `status` is given |
 | `agent_status` | `status` (`blocked`\|`waiting`\|`working`), `reason?` | your updated agent |
+| `msg_send` | `body`, `to?` (handle) | the message; without `to` it goes to every agent in the project |
+| `msg_inbox` | `unread_only?` (default true), `limit?` (default 20, max 100) | your messages oldest first, marked read |
 
 ### Agents
 
@@ -240,6 +242,9 @@ current and `agent_status` lets an agent mark itself blocked. Agents live in
 `~/.xmcp/global.db`, so the agent tools need Claude Code (`xmcp serve` reads
 `CLAUDE_CODE_SESSION_ID`), and the global DB on (not `XMCP_GLOBAL=0`). Install
 the hooks (`xmcp hooks install`) for live statuses.
+
+Private memories (`scope: private`) are visible only to their author while its
+session runs; after it ends, any agent in the project can read them.
 
 Bad input (unknown kind, unknown id, blank query) returns a tool error with a
 message. It does not break the session.

@@ -30,6 +30,8 @@ async fn connect_env(
             .arg("--project")
             .arg(root)
             .env("XMCP_GLOBAL_DB", global)
+            .env("XMCP_CONFIG", global.with_extension("toml"))
+            .env_remove("XMCP_PROJECT")
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env_remove("CLAUDE_PID")
             .env_remove("XMCP_GLOBAL");
@@ -102,6 +104,8 @@ async fn tools_roundtrip_and_log_events() {
         "memory_search",
         "agent_list",
         "agent_status",
+        "msg_send",
+        "msg_inbox",
     ] {
         assert!(names.contains(&n.to_string()), "missing {n}");
     }
@@ -601,4 +605,114 @@ async fn agent_list_defaults_to_the_agents_own_project() {
     .await;
     let l = json_of(&call(&c, "agent_list", json!({})).await);
     assert_eq!(l["agents"][0]["handle"], "aaaaaa");
+}
+
+#[tokio::test]
+async fn agents_message_each_other() {
+    let (_d, proj, g) = proj_dir();
+    let a = connect_env(
+        &proj,
+        &g,
+        "a",
+        &[("CLAUDE_CODE_SESSION_ID", Some("aaaaaa11"))],
+    )
+    .await;
+    let b = connect_env(
+        &proj,
+        &g,
+        "b",
+        &[("CLAUDE_CODE_SESSION_ID", Some("bbbbbb11"))],
+    )
+    .await;
+    json_of(&call(&b, "agent_list", json!({})).await); // registers b
+    json_of(&call(&a, "msg_send", json!({"body": "all hands"})).await);
+    json_of(&call(&a, "msg_send", json!({"body": "just you", "to": "@bbbbbb"})).await);
+    let inbox = json_of(&call(&b, "msg_inbox", json!({})).await);
+    let bodies: Vec<_> = inbox
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["body"].as_str().unwrap())
+        .collect();
+    assert_eq!(bodies, ["all hands", "just you"]);
+    assert_eq!(json_of(&call(&b, "msg_inbox", json!({})).await), json!([]));
+    assert_eq!(
+        json_of(&call(&b, "msg_inbox", json!({"unread_only": false})).await)
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn msg_send_rejects_unknown_handle_and_blank_body() {
+    let (_d, proj, g) = proj_dir();
+    let a = connect_env(
+        &proj,
+        &g,
+        "a",
+        &[("CLAUDE_CODE_SESSION_ID", Some("aaaaaa11"))],
+    )
+    .await;
+    let r = call(&a, "msg_send", json!({"body": "x", "to": "@nobody"})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("nobody"), "{}", text(&r));
+    assert_eq!(
+        call(&a, "msg_send", json!({"body": " "})).await.is_error,
+        Some(true)
+    );
+}
+
+#[tokio::test]
+async fn private_memory_and_handoff_over_mcp() {
+    let (_d, proj, g) = proj_dir();
+    let a = connect_env(
+        &proj,
+        &g,
+        "a",
+        &[("CLAUDE_CODE_SESSION_ID", Some("aaaaaa11"))],
+    )
+    .await;
+    let b = connect_env(
+        &proj,
+        &g,
+        "b",
+        &[("CLAUDE_CODE_SESSION_ID", Some("bbbbbb11"))],
+    )
+    .await;
+    json_of(&call(&b, "agent_list", json!({})).await);
+    let p = json_of(
+        &call(
+            &a,
+            "memory_write",
+            json!({"kind": "note", "title": "mine", "body": "x", "scope": "private"}),
+        )
+        .await,
+    );
+    let r = call(&b, "memory_get", json!({"id": p["id"]})).await;
+    assert_eq!(r.is_error, Some(true)); // a is live
+    let h = json_of(
+        &call(
+            &a,
+            "memory_write",
+            json!({"kind": "handoff", "title": "auth next", "body": "do refresh", "to": "@bbbbbb"}),
+        )
+        .await,
+    );
+    let inbox = json_of(&call(&b, "msg_inbox", json!({})).await);
+    assert!(
+        inbox[0]["body"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("#{}", h["id"])),
+        "{inbox}"
+    );
+    let bad = call(
+        &a,
+        "memory_write",
+        json!({"kind": "handoff", "title": "t", "body": "b", "to": "@nobody"}),
+    )
+    .await;
+    assert_eq!(bad.is_error, Some(true));
 }

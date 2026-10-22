@@ -38,6 +38,22 @@ pub struct AgentListArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct MsgSendArgs {
+    /// The message
+    pub body: String,
+    /// Recipient handle (@abc123); omit to broadcast to every agent in this project
+    pub to: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MsgInboxArgs {
+    /// Only messages you haven't seen (default true)
+    pub unread_only: Option<bool>,
+    /// Max messages (default 20, max 100)
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct AgentStatusArgs {
     /// blocked, waiting or working
     pub status: AgentStatus,
@@ -139,6 +155,49 @@ impl XmcpServer {
         own.ok_or_else(|| StoreError::Invalid(NO_SESSION.into()))
     }
 
+    /// Whose private memories this caller can read: its own, and those of
+    /// agents in its project that are no longer running.
+    fn access(&self) -> Access {
+        let me = self.me().ok();
+        let live_others = self.global().ok().and_then(|g| {
+            let project = me
+                .as_ref()
+                .map_or(self.project.clone(), |m| m.project.clone());
+            let f = CrewFilter {
+                project: Some(project),
+                ..Default::default()
+            };
+            let crew = g.crew_list(&f).ok()?;
+            Some(
+                crew.into_iter()
+                    .map(|m| m.session_id)
+                    .filter(|id| me.as_ref().is_none_or(|m| &m.session_id != id))
+                    .collect(),
+            )
+        });
+        Access {
+            me: me.map(|m| m.session_id),
+            live_others,
+        }
+    }
+
+    /// `memory_write`; a handoff note with `to` also messages its recipient,
+    /// whose handle is checked before anything is stored.
+    fn write_memory(&self, agent: Option<i64>, w: &WriteMemory) -> Result<i64, StoreError> {
+        let Some(to) = &w.to else {
+            return self.store().memory_write(agent, &self.access(), w);
+        };
+        let me = self.me()?;
+        if self.global()?.crew_by_handle(to)?.is_none() {
+            return Err(StoreError::UnknownAgent(to.trim_start_matches('@').into()));
+        }
+        let id = self.store().memory_write(agent, &self.access(), w)?;
+        let body = format!("handoff note #{id}: {} (memory_get {id})", w.title);
+        self.global()?
+            .msg_send(&me.project, Some(&me.session_id), Some(to), &body)?;
+        Ok(id)
+    }
+
     fn agent_id(&self) -> Option<i64> {
         self.agent.get().copied()
     }
@@ -196,8 +255,7 @@ impl XmcpServer {
         args: JsonObject,
     ) -> Result<CallToolResult, McpError> {
         let agent = self.agent_for(&meta, &peer);
-        let r = parse::<WriteMemory>(args)
-            .and_then(|w| self.store().memory_write(agent, &Access::default(), &w));
+        let r = parse::<WriteMemory>(args).and_then(|w| self.write_memory(agent, &w));
         to_result(r.map(|id| serde_json::json!({ "id": id })))
     }
 
@@ -214,7 +272,7 @@ impl XmcpServer {
         let agent = self.agent_for(&meta, &peer);
         to_result(
             parse::<GetArgs>(args)
-                .and_then(|a| self.store().memory_get(agent, &Access::default(), a.id)),
+                .and_then(|a| self.store().memory_get(agent, &self.access(), a.id)),
         )
     }
 
@@ -231,7 +289,7 @@ impl XmcpServer {
         let agent = self.agent_for(&meta, &peer);
         to_result(
             parse::<ListFilter>(args)
-                .and_then(|f| self.store().memory_list(agent, &Access::default(), &f)),
+                .and_then(|f| self.store().memory_list(agent, &self.access(), &f)),
         )
     }
 
@@ -248,7 +306,7 @@ impl XmcpServer {
         let agent = self.agent_for(&meta, &peer);
         let r = parse::<SearchArgs>(args).and_then(|a| {
             self.store()
-                .memory_search(agent, &Access::default(), &a.query, a.limit)
+                .memory_search(agent, &self.access(), &a.query, a.limit)
         });
         to_result(r)
     }
@@ -310,13 +368,47 @@ impl XmcpServer {
         });
         to_result(r)
     }
+
+    #[tool(
+        description = "Message agents: omit \"to\" to broadcast to every agent in this project, or give a handle (@abc123) for one agent. They see it on their next turn.",
+        input_schema = schema::<MsgSendArgs>()
+    )]
+    async fn msg_send(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        let r = parse::<MsgSendArgs>(args).and_then(|a| {
+            let me = self.me()?;
+            self.global()?
+                .msg_send(&me.project, Some(&me.session_id), a.to.as_deref(), &a.body)
+        });
+        to_result(r)
+    }
+
+    #[tool(
+        description = "Your messages (direct and project broadcasts), oldest first; returned messages are marked read.",
+        input_schema = schema::<MsgInboxArgs>()
+    )]
+    async fn msg_inbox(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        let r = parse::<MsgInboxArgs>(args).and_then(|a| {
+            let me = self.me()?;
+            let limit = a.limit.unwrap_or(20).clamp(1, 100);
+            let mut g = self.global()?;
+            let msgs = if a.unread_only.unwrap_or(true) {
+                g.msg_unread(&me.session_id, limit)?
+            } else {
+                g.msg_recent(&me.session_id, limit)?
+            };
+            let ids: Vec<i64> = msgs.iter().map(|m| m.id).collect();
+            g.msg_mark_read(&me.session_id, &ids)?;
+            Ok(msgs)
+        });
+        to_result(r)
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for XmcpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions("Shared project memory for agents working on this repo. Record decisions, specs and notes with memory_write; check memory_search before starting work.")
+            .with_instructions("Shared project memory and messaging for agents working on this repo. Record decisions, specs and notes with memory_write; check memory_search before starting work. Talk to other agents with msg_send; agent_list shows who is here.")
     }
 
     async fn initialize(
