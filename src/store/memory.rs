@@ -77,8 +77,10 @@ impl Access {
     }
 }
 
-/// Rows of `memories m` the caller (`:me`, `:others`) may read.
-const VISIBLE: &str = "(m.scope = 'project' OR m.owner = :me OR (:others IS NOT NULL
+/// Rows of `memories m` the caller (`:me`, `:others`) may read. Without an
+/// identity (`:me` NULL) only project memories.
+const VISIBLE: &str =
+    "(m.scope = 'project' OR m.owner = :me OR (:me IS NOT NULL AND :others IS NOT NULL
      AND (m.owner IS NULL OR m.owner NOT IN (SELECT value FROM json_each(:others)))))";
 
 /// `memory_write` arguments: create a memory, or update one by id.
@@ -444,7 +446,15 @@ mod tests {
                 .as_deref(),
             Some("a")
         );
-        // no identity: private hidden
+        // no identity: private hidden, even when the live agents are known
+        let anon = Access {
+            me: None,
+            live_others: Some(vec![]),
+        };
+        assert!(matches!(
+            s.memory_get(None, &anon, id),
+            Err(StoreError::NotFound(_))
+        ));
         assert!(
             s.memory_list(None, &Access::default(), &ListFilter::default())
                 .unwrap()

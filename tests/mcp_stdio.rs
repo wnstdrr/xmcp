@@ -716,3 +716,37 @@ async fn private_memory_and_handoff_over_mcp() {
     .await;
     assert_eq!(bad.is_error, Some(true));
 }
+
+#[tokio::test]
+async fn live_private_memory_hidden_across_project_keys() {
+    // a's agent was keyed elsewhere by hooks; its serve is pinned to proj
+    let (_d, proj, g) = proj_dir();
+    Store::open_path(&g)
+        .unwrap()
+        .crew_ensure("aaaaaa11", "/elsewhere", None)
+        .unwrap();
+    let a = connect_env(
+        &proj,
+        &g,
+        "a",
+        &[("CLAUDE_CODE_SESSION_ID", Some("aaaaaa11"))],
+    )
+    .await;
+    let b = connect_env(
+        &proj,
+        &g,
+        "b",
+        &[("CLAUDE_CODE_SESSION_ID", Some("bbbbbb11"))],
+    )
+    .await;
+    let p = json_of(
+        &call(
+            &a,
+            "memory_write",
+            json!({"kind": "note", "title": "mine", "body": "x", "scope": "private"}),
+        )
+        .await,
+    );
+    let r = call(&b, "memory_get", json!({"id": p["id"]})).await;
+    assert_eq!(r.is_error, Some(true), "{}", text(&r));
+}

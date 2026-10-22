@@ -156,27 +156,19 @@ impl XmcpServer {
     }
 
     /// Whose private memories this caller can read: its own, and those of
-    /// agents in its project that are no longer running.
+    /// agents that are no longer running. Without an identity, none.
     fn access(&self) -> Access {
-        let me = self.me().ok();
+        let Ok(me) = self.me() else {
+            return Access::default();
+        };
+        // Every live session, not just this project's: a project key can differ
+        // from the DB a memory lives in, and hiding too much is the safe side.
         let live_others = self.global().ok().and_then(|g| {
-            let project = me
-                .as_ref()
-                .map_or(self.project.clone(), |m| m.project.clone());
-            let f = CrewFilter {
-                project: Some(project),
-                ..Default::default()
-            };
-            let crew = g.crew_list(&f).ok()?;
-            Some(
-                crew.into_iter()
-                    .map(|m| m.session_id)
-                    .filter(|id| me.as_ref().is_none_or(|m| &m.session_id != id))
-                    .collect(),
-            )
+            let ids = g.crew_live_ids().ok()?;
+            Some(ids.into_iter().filter(|id| id != &me.session_id).collect())
         });
         Access {
-            me: me.map(|m| m.session_id),
+            me: Some(me.session_id),
             live_others,
         }
     }

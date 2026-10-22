@@ -299,6 +299,15 @@ impl Store {
         Ok(m)
     }
 
+    /// Session ids of every running agent, across all projects.
+    pub fn crew_live_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id FROM crew WHERE status NOT IN ('done', 'failed', 'ended')",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// End running agents whose `claude` process is gone, or that have no
     /// pid and haven't been seen for a day. Returns how many were ended.
     pub fn crew_reap(&mut self) -> Result<usize> {
@@ -487,6 +496,21 @@ mod tests {
             AgentStatus::Working
         );
         assert_eq!(s.crew_list(&CrewFilter::default()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn live_ids_span_projects_without_a_cap() {
+        let (_d, mut s) = temp_store();
+        for i in 0..205 {
+            s.crew_ensure(&format!("s{i:05}"), "/r/p", None).unwrap();
+        }
+        s.crew_ensure("other111", "/r/q", None).unwrap();
+        s.crew_set_status("s00000", AgentStatus::Ended, None)
+            .unwrap();
+        let ids = s.crew_live_ids().unwrap();
+        assert_eq!(ids.len(), 205);
+        assert!(ids.contains(&"other111".to_string()));
+        assert!(!ids.contains(&"s00000".to_string()));
     }
 
     #[test]
