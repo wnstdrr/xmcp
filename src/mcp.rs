@@ -120,6 +120,7 @@ impl XmcpServer {
     /// ended (`/clear`), the newest live session of the same `claude` process.
     fn me(&self) -> Result<CrewMember, StoreError> {
         let mut g = self.global()?;
+        g.crew_reap()?;
         let pid = crate::pid::claude_pid();
         let own = match &self.session {
             Some(id) => match g.crew_get(id)? {
@@ -128,8 +129,10 @@ impl XmcpServer {
             },
             None => None,
         };
+        // A pid can be reused, so only adopt a session of this project.
         if let Some(pid) = pid
             && let Some(m) = g.crew_by_claude_pid(pid)?
+            && m.project == self.project
         {
             return Ok(m);
         }
@@ -250,7 +253,8 @@ impl XmcpServer {
     )]
     async fn agent_list(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
         let r = parse::<AgentListArgs>(args).and_then(|a| {
-            let you = self.me().ok().map(|m| m.handle);
+            let me = self.me().ok();
+            // Default to the project hooks keyed this agent by (it can differ from `-p`).
             let project = match a.project.as_deref() {
                 Some("all") => None,
                 Some(p) => Some(
@@ -258,14 +262,20 @@ impl XmcpServer {
                         .to_string_lossy()
                         .into_owned(),
                 ),
-                None => Some(self.project.clone()),
+                None => Some(
+                    me.as_ref()
+                        .map_or(self.project.clone(), |m| m.project.clone()),
+                ),
             };
+            let you = me.map(|m| m.handle);
             let f = CrewFilter {
                 project,
                 status: a.status,
                 all: false,
             };
-            let agents = self.global()?.crew_list(&f)?;
+            let mut g = self.global()?;
+            g.crew_reap()?;
+            let agents = g.crew_list(&f)?;
             Ok(serde_json::json!({ "you": you, "agents": agents }))
         });
         to_result(r)

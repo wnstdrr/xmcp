@@ -85,7 +85,9 @@ fn agents(project: Option<PathBuf>, all: bool) -> anyhow::Result<()> {
         let root = project_root(project)?;
         Some(xmcp::root::canonical(&root).to_string_lossy().into_owned())
     };
-    let crew = Store::open_path(&db)?.crew_list(&CrewFilter {
+    let mut store = Store::open_path(&db)?;
+    store.crew_reap()?;
+    let crew = store.crew_list(&CrewFilter {
         project,
         status: None,
         all,

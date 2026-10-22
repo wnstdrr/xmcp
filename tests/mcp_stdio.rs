@@ -462,14 +462,15 @@ async fn after_clear_serve_follows_the_new_session() {
     let (_d, proj, g) = proj_dir();
     // the test process is serve's parent, so it plays `claude`
     let me = std::process::id() as i64;
+    // hooks key agents by the canonical project root
+    let key = std::fs::canonicalize(&proj).unwrap();
+    let proj_key = key.to_str().unwrap();
     {
         let mut s = Store::open_path(&g).unwrap();
-        s.crew_ensure("old11111", proj.to_str().unwrap(), Some(me))
-            .unwrap();
+        s.crew_ensure("old11111", proj_key, Some(me)).unwrap();
         s.crew_set_status("old11111", AgentStatus::Ended, None)
             .unwrap();
-        s.crew_ensure("new22222", proj.to_str().unwrap(), Some(me))
-            .unwrap();
+        s.crew_ensure("new22222", proj_key, Some(me)).unwrap();
     }
     let c = connect_env(
         &proj,
@@ -525,4 +526,68 @@ async fn global_off_agent_tools_error_but_memory_works() {
         )
         .await,
     );
+}
+
+#[tokio::test]
+async fn dead_agents_drop_out_of_agent_list() {
+    let (_d, proj, g) = proj_dir();
+    let key = std::fs::canonicalize(&proj).unwrap();
+    Store::open_path(&g)
+        .unwrap()
+        .crew_ensure("dead1111", key.to_str().unwrap(), Some(i32::MAX as i64))
+        .unwrap();
+    let c = connect_env(
+        &proj,
+        &g,
+        "a",
+        &[("CLAUDE_CODE_SESSION_ID", Some("aaaaaa11"))],
+    )
+    .await;
+    let l = json_of(&call(&c, "agent_list", json!({})).await);
+    let handles: Vec<_> = l["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["handle"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(handles, ["aaaaaa"]);
+}
+
+#[tokio::test]
+async fn pid_fallback_never_adopts_another_projects_agent() {
+    let (_d, proj, g) = proj_dir();
+    // a live agent elsewhere whose claude pid happens to be serve's parent
+    Store::open_path(&g)
+        .unwrap()
+        .crew_ensure(
+            "other111",
+            "/some/other/project",
+            Some(std::process::id() as i64),
+        )
+        .unwrap();
+    let c = connect_env(&proj, &g, "codex", &[]).await;
+    let r = call(&c, "agent_status", json!({"status": "working"})).await;
+    assert_eq!(r.is_error, Some(true), "{}", text(&r));
+}
+
+#[tokio::test]
+async fn agent_list_defaults_to_the_agents_own_project() {
+    // hooks keyed the session by its cwd; serve was pinned elsewhere with -p
+    let (dir, proj, g) = proj_dir();
+    let cwd = dir.path().join("cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let cwd_key = std::fs::canonicalize(&cwd).unwrap();
+    Store::open_path(&g)
+        .unwrap()
+        .crew_ensure("aaaaaa11", cwd_key.to_str().unwrap(), None)
+        .unwrap();
+    let c = connect_env(
+        &proj,
+        &g,
+        "a",
+        &[("CLAUDE_CODE_SESSION_ID", Some("aaaaaa11"))],
+    )
+    .await;
+    let l = json_of(&call(&c, "agent_list", json!({})).await);
+    assert_eq!(l["agents"][0]["handle"], "aaaaaa");
 }

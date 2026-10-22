@@ -205,8 +205,10 @@ pub fn run() {
     let Some(first) = updates.first() else {
         return;
     };
-    let root =
-        (!first.project.is_empty()).then(|| crate::root::project_key(Path::new(&first.project)));
+    // Same root as `serve`: $XMCP_PROJECT wins over the cwd's repo.
+    let env = std::env::var_os(crate::root::ENV_VAR).map(std::path::PathBuf::from);
+    let root = (!first.project.is_empty())
+        .then(|| crate::root::project_key(env.as_deref(), Path::new(&first.project)));
     let claude_pid = crate::pid::claude_pid();
     for u in &mut updates {
         u.root = root.clone();

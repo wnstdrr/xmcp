@@ -17,6 +17,7 @@ fn hook(global: &Path, input: &str, extra_env: &[(&str, &str)]) -> (i32, String)
     cmd.arg("hook")
         .env("XMCP_GLOBAL_DB", global)
         .env_remove("XMCP_GLOBAL")
+        .env_remove("XMCP_PROJECT")
         .env_remove("CLAUDE_PID");
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -92,6 +93,29 @@ fn hook_records_crew_at_project_root_from_subdir() {
         std::fs::canonicalize(&repo).unwrap().to_string_lossy()
     );
     assert_eq!(m.claude_pid, Some(4242));
+}
+
+#[test]
+fn hook_project_honors_xmcp_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let g = dir.path().join("global.db");
+    let (code, _) = hook(
+        &g,
+        &fixture("SessionStart"),
+        &[("XMCP_PROJECT", other.to_str().unwrap())],
+    );
+    assert_eq!(code, 0);
+    let m = Store::open_path(&g)
+        .unwrap()
+        .crew_get("s-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        m.project,
+        std::fs::canonicalize(&other).unwrap().to_string_lossy()
+    );
 }
 
 #[test]

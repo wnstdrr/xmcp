@@ -1,7 +1,8 @@
 //! Agents: one row per Claude Code session, with a short handle and a status.
 
 use super::{NOW, Result, SessionKind, SessionUpdate, Store, StoreError};
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef};
+use crate::pid::pid_alive;
+use rusqlite::types::{FromSql, FromSqlResult, ToSqlOutput, ValueRef};
 use rusqlite::{OptionalExtension, Row, ToSql, params};
 use serde::{Deserialize, Serialize};
 
@@ -40,11 +41,10 @@ impl ToSql for AgentStatus {
     }
 }
 
+/// Unknown statuses (a newer build) read as working, so older hooks keep recording.
 impl FromSql for AgentStatus {
     fn column_result(v: ValueRef<'_>) -> FromSqlResult<Self> {
-        let s = v.as_str()?;
-        AgentStatus::parse(s)
-            .ok_or_else(|| FromSqlError::Other(format!("unknown status {s:?}").into()))
+        Ok(AgentStatus::parse(v.as_str()?).unwrap_or(AgentStatus::Working))
     }
 }
 
@@ -299,6 +299,44 @@ impl Store {
         Ok(m)
     }
 
+    /// End running agents whose `claude` process is gone, or that have no
+    /// pid and haven't been seen for a day. Returns how many were ended.
+    pub fn crew_reap(&mut self) -> Result<usize> {
+        let tx = self.write_tx()?;
+        let gone: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT session_id, claude_pid, julianday('now') - julianday(last_seen) > 1
+                 FROM crew WHERE status NOT IN ('done', 'failed', 'ended')",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            })?;
+            let mut gone = vec![];
+            for row in rows {
+                let (id, pid, stale) = row?;
+                if pid.map_or(stale, |p| !pid_alive(p)) {
+                    gone.push(id);
+                }
+            }
+            gone
+        };
+        for id in &gone {
+            tx.execute(
+                &format!(
+                    "UPDATE crew SET status = ?2, status_reason = 'process gone', ended_at = {NOW}
+                     WHERE session_id = ?1"
+                ),
+                params![id, AgentStatus::Ended],
+            )?;
+        }
+        tx.commit()?;
+        Ok(gone.len())
+    }
+
     /// Set an agent's status; `reason` replaces (or, if `None`, clears) the old one.
     pub fn crew_set_status(
         &mut self,
@@ -404,6 +442,51 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(s.crew_list(&f).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn reap_ends_agents_whose_process_is_gone() {
+        let (_d, mut s) = temp_store();
+        let me = std::process::id() as i64;
+        s.crew_ensure("alive111", "/r/p", Some(me)).unwrap();
+        s.crew_ensure("dead1111", "/r/p", Some(i32::MAX as i64))
+            .unwrap();
+        s.crew_ensure("nopid111", "/r/p", None).unwrap();
+        s.crew_ensure("stale111", "/r/p", None).unwrap();
+        s.conn
+            .execute(
+                "UPDATE crew SET last_seen = '2000-01-01T00:00:00.000Z' WHERE session_id = 'stale111'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(s.crew_reap().unwrap(), 2);
+        let status = |s: &Store, id: &str| s.crew_get(id).unwrap().unwrap().status;
+        assert_eq!(status(&s, "alive111"), AgentStatus::Working);
+        assert_eq!(status(&s, "nopid111"), AgentStatus::Working);
+        assert_eq!(status(&s, "dead1111"), AgentStatus::Ended);
+        assert_eq!(status(&s, "stale111"), AgentStatus::Ended);
+        assert_eq!(
+            s.crew_get("dead1111")
+                .unwrap()
+                .unwrap()
+                .status_reason
+                .as_deref(),
+            Some("process gone")
+        );
+    }
+
+    #[test]
+    fn unknown_status_from_a_newer_build_reads_as_working() {
+        let (_d, mut s) = temp_store();
+        s.crew_ensure("aaaaaa11", "/r/p", None).unwrap();
+        s.conn
+            .execute("UPDATE crew SET status = 'hibernating'", [])
+            .unwrap();
+        assert_eq!(
+            s.crew_get("aaaaaa11").unwrap().unwrap().status,
+            AgentStatus::Working
+        );
+        assert_eq!(s.crew_list(&CrewFilter::default()).unwrap().len(), 1);
     }
 
     #[test]

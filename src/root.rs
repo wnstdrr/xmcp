@@ -46,9 +46,10 @@ pub fn canonical(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
-/// The key agents of one project share: the canonical project root of `cwd`.
-pub fn project_key(cwd: &Path) -> String {
-    canonical(&resolve(None, None, cwd))
+/// The key agents of one project share: the canonical project root
+/// (`env` is `$XMCP_PROJECT`, honored as `serve` does).
+pub fn project_key(env: Option<&Path>, cwd: &Path) -> String {
+    canonical(&resolve(None, env, cwd))
         .to_string_lossy()
         .into_owned()
 }
@@ -123,8 +124,15 @@ mod tests {
         fs::create_dir_all(repo.join(".git")).unwrap();
         fs::create_dir_all(repo.join("a/b")).unwrap();
         assert_eq!(
-            project_key(&repo.join("a/b")),
+            project_key(None, &repo.join("a/b")),
             canonical(&repo).to_string_lossy()
+        );
+        // $XMCP_PROJECT wins, as it does for `serve`
+        let other = tmp.path().join("other");
+        fs::create_dir_all(&other).unwrap();
+        assert_eq!(
+            project_key(Some(&other), &repo.join("a/b")),
+            canonical(&other).to_string_lossy()
         );
         assert_eq!(
             canonical(Path::new("/no/such/dir")),
