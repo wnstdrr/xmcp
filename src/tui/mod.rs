@@ -1,6 +1,7 @@
 //! `xmcp tui`: the terminal dashboard. Agents as a stack of cards (the selected
 //! one previews its conversation), the project feed and chat, and what needs you.
 
+pub mod app;
 pub mod context;
 pub mod data;
 pub mod state;

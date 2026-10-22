@@ -2,9 +2,10 @@
 //! against ratatui's TestBackend).
 
 use crate::store::AgentStatus;
+use crate::store::Message;
 use crate::tui::context::format_tokens;
-use crate::tui::data::{Card, Snapshot, Who};
-use crate::tui::state::Ui;
+use crate::tui::data::{Card, Need, Snapshot, Who};
+use crate::tui::state::{Focus, Input, Ui};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -178,6 +179,106 @@ fn draw_stack(f: &mut Frame, area: Rect, snap: &Snapshot, ui: &Ui) {
     }
 }
 
+/// `HH:MM` of an RFC 3339 timestamp.
+fn hhmm(ts: &str) -> &str {
+    ts.get(11..16).unwrap_or(ts)
+}
+
+pub fn feed_line(m: &Message) -> String {
+    let from = match (&m.sender, &m.sender_handle) {
+        (None, _) => "user".to_string(),
+        (Some(_), Some(h)) => format!("@{h}"),
+        (Some(id), None) => format!("@{id}"),
+    };
+    let to = match (&m.recipient, &m.recipient_handle) {
+        (None, _) => "all".to_string(),
+        (Some(_), Some(h)) => format!("@{h}"),
+        (Some(id), None) => format!("@{id}"),
+    };
+    format!(
+        "{} {from} → {to}: {}",
+        hhmm(&m.ts),
+        m.body.replace('\n', " ")
+    )
+}
+
+pub fn need_line(n: &Need) -> String {
+    match n {
+        Need::Approval(a) => format!(
+            "#{} @{} {} {}",
+            a.id,
+            a.handle.as_deref().unwrap_or(&a.session_id),
+            a.tool,
+            a.input
+        ),
+        Need::Draft(s) => format!(
+            "draft {} — {} (by {})",
+            s.name,
+            s.description,
+            s.author.as_deref().unwrap_or("the user")
+        ),
+    }
+}
+
+fn draw_right(f: &mut Frame, area: Rect, snap: &Snapshot, ui: &Ui) {
+    let needs_h = if snap.needs.is_empty() {
+        0
+    } else {
+        (snap.needs.len() as u16 + 2).min(area.height / 3).max(3)
+    };
+    let parts = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(needs_h), Constraint::Min(0)])
+        .split(area);
+    if needs_h > 0 {
+        let w = parts[0].width.saturating_sub(2) as usize;
+        let lines: Vec<Line> = snap
+            .needs
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let style = if ui.focus == Focus::Needs && i == ui.need {
+                    Style::default().add_modifier(Modifier::REVERSED)
+                } else {
+                    Style::default().fg(Color::Yellow)
+                };
+                Line::styled(fit(&need_line(n), w), style)
+            })
+            .collect();
+        f.render_widget(
+            Paragraph::new(lines)
+                .block(Block::default().borders(Borders::ALL).title(" needs you ")),
+            parts[0],
+        );
+    }
+    let block = Block::default().borders(Borders::ALL).title(" feed ");
+    let inner = block.inner(parts[1]);
+    let w = inner.width as usize;
+    let feed: Vec<String> = snap
+        .feed
+        .iter()
+        .map(feed_line)
+        .filter(|l| ui.filter.is_empty() || crate::tui::text::matches(&ui.filter, l))
+        .collect();
+    let skip = feed.len().saturating_sub(inner.height as usize);
+    let lines: Vec<Line> = feed[skip..].iter().map(|l| Line::raw(fit(l, w))).collect();
+    f.render_widget(Paragraph::new(lines).block(block), parts[1]);
+}
+
+/// The footer: what you're typing, else the last result, else the keys.
+fn footer(ui: &Ui) -> String {
+    match &ui.input {
+        Some(Input::Chat(b)) => {
+            format!("chat> {b}▏  (Enter send · Esc cancel · @handle for one agent)")
+        }
+        Some(Input::NewTask(b)) => format!("new agent task> {b}▏"),
+        Some(Input::DenyReason(id, b)) => format!("deny #{id}, reason (optional)> {b}▏"),
+        Some(Input::Confirm(crate::tui::state::Action::Kill(h))) => format!("stop @{h}? y/n"),
+        Some(Input::Filter(b)) => format!("filter> {b}▏"),
+        None => ui.status_line.clone().unwrap_or_else(|| KEYS.to_string()),
+    }
+}
+
 /// The whole dashboard.
 pub fn draw(f: &mut Frame, snap: &Snapshot, ui: &Ui) {
     let area = f.area();
@@ -195,14 +296,14 @@ pub fn draw(f: &mut Frame, snap: &Snapshot, ui: &Ui) {
         .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
         .split(rows[0]);
     draw_stack(f, panes[0], snap, ui);
+    draw_right(f, panes[1], snap, ui);
+    let style = if ui.input.is_some() {
+        Style::default()
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
     f.render_widget(
-        Block::default().borders(Borders::ALL).title(" feed "),
-        panes[1],
-    );
-    let footer = ui.status_line.as_deref().unwrap_or(KEYS);
-    f.render_widget(
-        Paragraph::new(fit(footer, rows[1].width as usize))
-            .style(Style::default().fg(Color::DarkGray)),
+        Paragraph::new(fit(&footer(ui), rows[1].width as usize)).style(style),
         rows[1],
     );
 }

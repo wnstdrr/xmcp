@@ -164,7 +164,7 @@ pub(crate) mod tests {
         b.cards.swap(0, 1);
         ui.keep_selection(&a, &b);
         assert_eq!(b.cards[ui.selected].member.handle, "bbbbbb");
-        b.cards.truncate(0);
+        b.cards.clear();
         ui.keep_selection(&a, &b);
         assert_eq!(ui.selected, 0);
     }
