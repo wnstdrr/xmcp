@@ -299,7 +299,7 @@ xmcp skills -e greet        # copy it into this project's .claude/skills (-p for
 | `skill_list` | `query?` | approved skills: name and description |
 | `skill_get` | `name` | instructions and the command that runs its script (Claude runs it with Bash) |
 | `skill_write` | `name`, `description`, `instructions`, `script?`, `interpreter?`, `args?` | a draft that waits for your approval, and the command to approve it |
-| `skill_export` | `name`, `dest?` | copies a skill into the project's `.claude/skills` (only when you ask) |
+| `skill_export` | `name` | copies a skill into the project's `.claude/skills` (only when you ask); never overwrites a skill xmcp didn't export |
 
 ### Agents
 

@@ -993,7 +993,15 @@ async fn skills_roundtrip_with_approval() {
     xmcp::skills::approve(&dir.path().join("skills"), "greet").unwrap();
     let s = json_of(&call(&a, "skill_get", json!({"name": "greet"})).await);
     assert_eq!(s["description"], "say hi");
-    let e = json_of(&call(&a, "skill_export", json!({"name": "greet"})).await);
+    // no way to aim an export elsewhere
+    let e = json_of(
+        &call(
+            &a,
+            "skill_export",
+            json!({"name": "greet", "dest": "/tmp/elsewhere"}),
+        )
+        .await,
+    );
     let out = e["exported_to"].as_str().unwrap();
     assert!(std::path::Path::new(out).join("SKILL.md").exists());
     assert!(out.ends_with(".claude/skills/greet"), "{out}");

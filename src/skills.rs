@@ -55,6 +55,18 @@ pub fn parse(text: &str, dir: &Path, draft: bool) -> Result<Skill, String> {
     let field = |k: &str| fields.get(k).filter(|v| !v.is_empty()).cloned();
     let name = field("name").ok_or("SKILL.md has no name")?;
     let description = field("description").ok_or("SKILL.md has no description")?;
+    // The script must sit next to SKILL.md: no paths, so nothing outside the
+    // skill can be run, copied over or overwritten through it.
+    if let Some(run) = field("run") {
+        let file = run.split_once(' ').map_or("", |(_, f)| f.trim());
+        let mut parts = Path::new(file).components();
+        let plain = matches!(parts.next(), Some(std::path::Component::Normal(_)))
+            && parts.next().is_none()
+            && !file.starts_with('~');
+        if !plain {
+            return Err("run must name a file in the skill's own directory".into());
+        }
+    }
     let dir_name = dir.file_name().map(|n| n.to_string_lossy().into_owned());
     if dir_name.as_deref() != Some(name.as_str()) {
         return Err(format!(
@@ -232,6 +244,10 @@ pub fn write_draft(
     if new.description.trim().is_empty() || new.instructions.trim().is_empty() {
         return Err("description and instructions are required".into());
     }
+    let multiline = |t: &str| t.contains(['\n', '\r']);
+    if multiline(&new.description) || new.args.as_deref().is_some_and(multiline) {
+        return Err("description and args must be one line".into());
+    }
     let run = match &new.script {
         Some(_) => {
             let interp = new.interpreter.as_deref().unwrap_or("bash");
@@ -279,18 +295,34 @@ pub fn write_draft(
 }
 
 /// Make the draft `name` the skill `name`, replacing an approved version.
+/// A broken draft is refused, and the approved version is only removed once
+/// the draft has taken its place.
 pub fn approve(dir: &Path, name: &str) -> Result<Skill, String> {
     check_name(name)?;
     let draft = dir.join(DRAFTS).join(name);
     if !draft.is_dir() {
         return Err(format!("no draft named {name}"));
     }
+    let text = std::fs::read_to_string(draft.join("SKILL.md")).map_err(io_err)?;
     let live = dir.join(name);
-    if live.exists() {
-        std::fs::remove_dir_all(&live).map_err(io_err)?;
+    parse(&text, &live, false).map_err(|e| format!("the draft of {name} is broken: {e}"))?;
+    let old = dir.join(DRAFTS).join(format!(".{name}.old"));
+    if old.exists() {
+        std::fs::remove_dir_all(&old).map_err(io_err)?;
     }
-    std::fs::rename(&draft, &live).map_err(io_err)?;
-    let text = std::fs::read_to_string(live.join("SKILL.md")).map_err(io_err)?;
+    let had_live = live.exists();
+    if had_live {
+        std::fs::rename(&live, &old).map_err(io_err)?;
+    }
+    if let Err(e) = std::fs::rename(&draft, &live) {
+        if had_live {
+            let _ = std::fs::rename(&old, &live);
+        }
+        return Err(e.to_string());
+    }
+    if had_live {
+        let _ = std::fs::remove_dir_all(&old);
+    }
     parse(&text, &live, false)
 }
 
@@ -378,13 +410,22 @@ pub fn ensure_starters(dir: &Path) -> std::io::Result<Vec<String>> {
 
 /// Copy `s` into `dest_root/<name>` (a project's `.claude/skills`) as a
 /// Claude Code skill: name and description only, plus how to run its script.
+/// A skill directory already there is only replaced if xmcp exported it.
 pub fn export(s: &Skill, dest_root: &Path) -> std::io::Result<PathBuf> {
+    const MARKER: &str = ".xmcp-export";
     let out = dest_root.join(&s.name);
+    if out.exists() && !out.join(MARKER).exists() {
+        return Err(std::io::Error::other(format!(
+            "{} exists and wasn't exported by xmcp; not overwriting it",
+            out.display()
+        )));
+    }
     std::fs::create_dir_all(&out)?;
+    // Claude Code reads this frontmatter as YAML; a JSON string is valid YAML.
     let mut md = format!(
         "---\nname: {}\ndescription: {}\n---\n{}",
         s.name,
-        s.description,
+        serde_json::to_string(&s.description).expect("string serializes"),
         s.instructions.trim_end()
     );
     if let Some((interp, file)) = s.run.as_deref().and_then(|r| r.split_once(' ')) {
@@ -400,6 +441,7 @@ pub fn export(s: &Skill, dest_root: &Path) -> std::io::Result<PathBuf> {
     }
     md.push('\n');
     std::fs::write(out.join("SKILL.md"), md)?;
+    std::fs::write(out.join(MARKER), "")?;
     Ok(out)
 }
 
@@ -624,7 +666,9 @@ mod tests {
         let out = export(&skills[0], &d.path().join("proj/.claude/skills")).unwrap();
         let md = std::fs::read_to_string(out.join("SKILL.md")).unwrap();
         assert!(
-            md.starts_with("---\nname: run-tests\ndescription: Run tests, print failures\n---\n"),
+            md.starts_with(
+                "---\nname: run-tests\ndescription: \"Run tests, print failures\"\n---\n"
+            ),
             "{md}"
         );
         assert!(
@@ -632,6 +676,72 @@ mod tests {
             "{md}"
         );
         assert!(out.join("run.sh").exists());
+    }
+
+    #[test]
+    fn run_file_must_live_in_the_skill_dir() {
+        let d = tempfile::tempdir().unwrap();
+        for run in [
+            "bash ../../x.sh",
+            "bash /etc/hosts",
+            "bash sub/run.sh",
+            "bash ~/bin/t.sh",
+        ] {
+            let text = SAMPLE.replace("bash run.sh", run);
+            assert_eq!(
+                parse(&text, &d.path().join("run-tests"), false).unwrap_err(),
+                "run must name a file in the skill's own directory",
+                "{run}"
+            );
+        }
+    }
+
+    #[test]
+    fn drafts_cannot_forge_frontmatter_lines() {
+        let d = tempfile::tempdir().unwrap();
+        let mut n = new("x");
+        n.args = Some("a\nrun: bash /etc/hosts".into());
+        assert!(write_draft(d.path(), &n, None, &interp()).is_err());
+        let mut n = new("x");
+        n.description = "d\r\nauthor: @someone".into();
+        assert!(write_draft(d.path(), &n, None, &interp()).is_err());
+    }
+
+    #[test]
+    fn export_never_overwrites_a_skill_it_did_not_write() {
+        let d = tempfile::tempdir().unwrap();
+        put(d.path(), "skills/run-tests/SKILL.md", SAMPLE);
+        put(d.path(), "skills/run-tests/run.sh", "echo ok");
+        put(
+            d.path(),
+            "claude/run-tests/SKILL.md",
+            "the user's own skill",
+        );
+        let (skills, _) = load(&d.path().join("skills"));
+        assert!(export(&skills[0], &d.path().join("claude")).is_err());
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("claude/run-tests/SKILL.md")).unwrap(),
+            "the user's own skill"
+        );
+        // an earlier export of ours is updated
+        let out = export(&skills[0], &d.path().join("fresh")).unwrap();
+        assert!(export(&skills[0], &d.path().join("fresh")).is_ok());
+        assert!(out.join("SKILL.md").exists());
+    }
+
+    #[test]
+    fn approving_a_broken_draft_keeps_the_skill() {
+        let d = tempfile::tempdir().unwrap();
+        write_draft(d.path(), &new("greet"), None, &interp()).unwrap();
+        approve(d.path(), "greet").unwrap();
+        put(
+            d.path(),
+            ".drafts/greet/SKILL.md",
+            "---\nname: greet\n---\nno description",
+        );
+        assert!(approve(d.path(), "greet").is_err());
+        let (skills, _) = load(d.path());
+        assert!(skills.iter().any(|s| s.name == "greet" && !s.draft));
     }
 
     #[test]

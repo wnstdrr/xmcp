@@ -82,8 +82,6 @@ pub struct SkillGetArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SkillExportArgs {
     pub name: String,
-    /// Directory to export into (default: <project>/.claude/skills)
-    pub dest: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -638,13 +636,9 @@ impl XmcpServer {
         let r = parse::<SkillExportArgs>(args).and_then(|a| {
             let (dir, _) = self.skills_env();
             let s = Self::approved_skill(&dir, &a.name)?;
-            let dest = match a.dest {
-                Some(d) => std::path::PathBuf::from(d),
-                None => {
-                    let project = self.me().map_or(self.project.clone(), |m| m.project);
-                    Path::new(&project).join(".claude").join("skills")
-                }
-            };
+            // Always this project's .claude/skills, never a path an agent picks.
+            let project = self.me().map_or(self.project.clone(), |m| m.project);
+            let dest = Path::new(&project).join(".claude").join("skills");
             let out = crate::skills::export(&s, &dest)?;
             Ok(serde_json::json!({ "exported_to": out }))
         });
