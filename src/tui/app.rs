@@ -3,7 +3,7 @@
 
 use crate::store::Store;
 pub use crate::tui::data::{Need, Snapshot};
-pub use crate::tui::state::{Focus, Input, Ui};
+pub use crate::tui::state::{Action, Focus, Input, Ui};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::Path;
 
@@ -92,6 +92,33 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Effect> {
             }
         }
         (_, KeyCode::Char('i')) => app.ui.input = Some(Input::Chat(String::new())),
+        (_, KeyCode::Char('n')) => app.ui.input = Some(Input::NewTask(String::new())),
+        (_, KeyCode::Char('s')) => return Some(Effect::Settings),
+        (_, KeyCode::Char('/')) => app.ui.input = Some(Input::Filter(app.ui.filter.clone())),
+        (Focus::Stack, KeyCode::Char('x')) => {
+            let cards = crate::tui::view::visible(&app.snap, &app.ui);
+            match cards.get(app.ui.selected) {
+                Some(c) if c.member.spawned && c.member.status.is_live() => {
+                    app.ui.input = Some(Input::Confirm(Action::Kill(c.member.handle.clone())))
+                }
+                Some(_) => {
+                    app.ui.status_line =
+                        Some("only running agents xmcp started can be stopped here".into())
+                }
+                None => {}
+            }
+        }
+        (Focus::Needs, KeyCode::Char(c @ ('a' | 'd'))) => {
+            let allow = c == 'a';
+            match app.snap.needs.get(app.ui.need) {
+                Some(Need::Approval(a)) if allow => return Some(Effect::Approve(a.id, true, None)),
+                Some(Need::Approval(a)) => {
+                    app.ui.input = Some(Input::DenyReason(a.id, String::new()))
+                }
+                Some(Need::Draft(s)) => return Some(Effect::Draft(s.name.clone(), allow)),
+                None => {}
+            }
+        }
         (Focus::Stack, KeyCode::Char('j') | KeyCode::Down) => app.ui.select_next(n),
         (Focus::Stack, KeyCode::Char('k') | KeyCode::Up) => app.ui.select_prev(n),
         (Focus::Needs, KeyCode::Char('j') | KeyCode::Down) => {
@@ -128,8 +155,50 @@ fn on_input(app: &mut App, input: Input, key: KeyEvent) -> Option<Effect> {
                 Some(Effect::Send { to, project, body })
             }
         },
-        other => {
-            app.ui.input = Some(other);
+        Input::NewTask(mut buf) => match edit(&mut buf, &key) {
+            None => {
+                app.ui.input = Some(Input::NewTask(buf));
+                None
+            }
+            Some(None) => None,
+            Some(Some(task)) if task.trim().is_empty() => None,
+            Some(Some(task)) => {
+                let Some(project) = app.selected_project() else {
+                    app.ui.status_line =
+                        Some("no project: select an agent or start with -p".into());
+                    return None;
+                };
+                Some(Effect::Spawn {
+                    project,
+                    task: task.trim().to_string(),
+                })
+            }
+        },
+        Input::DenyReason(id, mut buf) => match edit(&mut buf, &key) {
+            None => {
+                app.ui.input = Some(Input::DenyReason(id, buf));
+                None
+            }
+            Some(None) => None,
+            Some(Some(r)) => {
+                let r = r.trim().to_string();
+                Some(Effect::Approve(id, false, (!r.is_empty()).then_some(r)))
+            }
+        },
+        Input::Confirm(Action::Kill(h)) => {
+            (key.code == KeyCode::Char('y')).then_some(Effect::Kill(h))
+        }
+        Input::Filter(mut buf) => {
+            match key.code {
+                KeyCode::Enter => {}
+                KeyCode::Esc => app.ui.filter.clear(),
+                _ => {
+                    edit(&mut buf, &key);
+                    app.ui.filter = buf.clone();
+                    app.ui.selected = 0;
+                    app.ui.input = Some(Input::Filter(buf));
+                }
+            }
             None
         }
     }
@@ -144,9 +213,11 @@ pub fn apply(effect: &Effect, db: &Path, skills_dir: &Path) -> Result<String, St
 pub fn apply_with_socket(
     effect: &Effect,
     db: &Path,
-    _skills_dir: &Path,
-    _sock: &Path,
+    skills_dir: &Path,
+    sock: &Path,
 ) -> Result<String, String> {
+    use crate::daemon::{client, proto::Request};
+    let daemon = |e: anyhow::Error| format!("{e:#}");
     let store = || Store::open_path(db).map_err(|e| e.to_string());
     match effect {
         Effect::Send { to, project, body } => {
@@ -163,7 +234,43 @@ pub fn apply_with_socket(
                 }
             })
         }
-        _ => Err("not available yet".into()),
+        Effect::Spawn { project, task } => {
+            client::ensure_running_sync(sock).map_err(daemon)?;
+            let v = client::call_sync_at(
+                sock,
+                &Request::Spawn {
+                    project: project.clone(),
+                    task: task.clone(),
+                    parent: None,
+                    ticket: None,
+                },
+            )
+            .map_err(daemon)?;
+            Ok(format!("started @{}", v["handle"].as_str().unwrap_or("?")))
+        }
+        Effect::Kill(h) => {
+            client::call_sync_at(sock, &Request::Kill { handle: h.clone() }).map_err(daemon)?;
+            Ok(format!("stopped @{h}"))
+        }
+        Effect::Approve(id, allow, reason) => {
+            store()?
+                .approval_decide(*id, *allow, reason.as_deref())
+                .map_err(|e| e.to_string())?;
+            Ok(format!(
+                "{} #{id}",
+                if *allow { "allowed" } else { "denied" }
+            ))
+        }
+        Effect::Draft(name, ok) => {
+            if *ok {
+                crate::skills::approve(skills_dir, name)?;
+                Ok(format!("approved {name}"))
+            } else {
+                crate::skills::reject(skills_dir, name)?;
+                Ok(format!("rejected {name}"))
+            }
+        }
+        Effect::Settings | Effect::Quit => Ok(String::new()),
     }
 }
 
@@ -239,6 +346,113 @@ pub(crate) mod tests {
             }),
         ];
         s
+    }
+
+    /// A DB with agent work1111 (spawned, /r/p), its pending approval #1, and
+    /// a skill draft `greet` under `<dir>/skills`.
+    fn seeded_mix() -> (tempfile::TempDir, std::path::PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("global.db");
+        let mut s = Store::open_path(&db).unwrap();
+        s.crew_ensure("work1111", "/r/p", None).unwrap();
+        s.crew_mark_spawned("work1111", None, None).unwrap();
+        s.approval_request("work1111", "Write", &serde_json::json!({"file_path": "a"}))
+            .unwrap();
+        crate::skills::write_draft(
+            &d.path().join("skills"),
+            &crate::skills::NewSkill {
+                name: "greet".into(),
+                description: "say hi".into(),
+                instructions: "go".into(),
+                ..Default::default()
+            },
+            Some("@work11"),
+            &["bash".into()],
+        )
+        .unwrap();
+        (d, db)
+    }
+
+    #[test]
+    fn failed_actions_show_in_the_footer() {
+        let (d, db) = seeded_mix();
+        let mut app = app_with(crate::tui::data::snapshot(
+            Some(&db),
+            &d.path().join("skills"),
+            None,
+            8,
+        ));
+        let r = apply_with_socket(
+            &Effect::Kill("work11".into()),
+            &db,
+            d.path(),
+            &d.path().join("no-daemon.sock"),
+        );
+        app.ui.status_line = r.err();
+        let out = render(&app.snap, &app.ui, 100, 20);
+        assert!(
+            out.lines().last().unwrap().contains("not reachable"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn approvals_and_drafts_from_the_needs_list() {
+        let (d, db) = seeded_mix();
+        let skills = d.path().join("skills");
+        let mut app = app_with(crate::tui::data::snapshot(Some(&db), &skills, None, 8));
+        on_key(&mut app, tab()); // focus needs: approval #1 first
+        assert_eq!(
+            on_key(&mut app, key('a')),
+            Some(Effect::Approve(1, true, None))
+        );
+        assert_eq!(on_key(&mut app, key('d')), None); // asks for a reason
+        typed(&mut app, "no");
+        assert_eq!(
+            on_key(&mut app, enter()),
+            Some(Effect::Approve(1, false, Some("no".into())))
+        );
+        on_key(&mut app, key('j')); // the draft
+        assert_eq!(
+            on_key(&mut app, key('a')),
+            Some(Effect::Draft("greet".into(), true))
+        );
+        let sock = d.path().join("no.sock");
+        assert_eq!(
+            apply_with_socket(&Effect::Approve(1, true, None), &db, &skills, &sock).unwrap(),
+            "allowed #1"
+        );
+        assert_eq!(
+            apply_with_socket(&Effect::Draft("greet".into(), true), &db, &skills, &sock).unwrap(),
+            "approved greet"
+        );
+    }
+
+    #[test]
+    fn stop_asks_first_new_task_spawns_and_filter_narrows() {
+        let mut app = app_with(three_cards()); // @aaaaaa is spawned, in /r/p
+        assert_eq!(on_key(&mut app, key('x')), None); // asks y/n
+        assert_eq!(
+            on_key(&mut app, key('y')),
+            Some(Effect::Kill("aaaaaa".into()))
+        );
+        on_key(&mut app, key('x'));
+        assert_eq!(on_key(&mut app, key('n')), None); // no: cancelled
+        assert!(app.ui.input.is_none());
+        typed(&mut app, "nadd health");
+        assert_eq!(
+            on_key(&mut app, enter()),
+            Some(Effect::Spawn {
+                project: "/r/p".into(),
+                task: "add health".into()
+            })
+        );
+        typed(&mut app, "/locks");
+        assert_eq!(app.ui.filter, "locks");
+        on_key(&mut app, enter());
+        let out = render(&app.snap, &app.ui, 100, 20);
+        assert!(out.contains("@bbbbbb") && !out.contains("@cccccc"), "{out}");
+        assert_eq!(on_key(&mut app, key('s')), Some(Effect::Settings));
     }
 
     #[test]

@@ -10,25 +10,70 @@ pub mod text;
 pub mod view;
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// How often the dashboard re-reads the DB.
+const REFRESH: Duration = Duration::from_millis(500);
 
 /// Run the dashboard (or, with `headless`, print the feed) until `q`.
-pub fn run(_project: Option<PathBuf>, _headless: bool) -> anyhow::Result<()> {
-    use crossterm::event::{self, Event, KeyCode};
-    use ratatui::widgets::{Block, Borders};
+pub fn run(project: Option<PathBuf>, headless: bool) -> anyhow::Result<()> {
+    use crossterm::event::{self, Event, KeyEventKind};
+    let db = crate::root::global_db_from_env();
+    let cfg = crate::config::load_default();
+    let skills_dir = crate::skills::skills_dir(&cfg);
+    let project = project.map(|p| crate::root::canonical(&p).to_string_lossy().into_owned());
+    if headless {
+        anyhow::bail!("headless mode isn't available yet");
+    }
+    let mut ctx = context::projects_dir().map(context::ContextWatch::new);
     let (_guard, mut term) = term::Guard::enter()?;
+    let mut app = app::App {
+        ui: state::Ui::default(),
+        snap: data::Snapshot::default(),
+        project,
+    };
+    let mut refreshed: Option<Instant> = None;
     loop {
-        term.draw(|f| {
-            f.render_widget(
-                Block::default().borders(Borders::ALL).title("xmcp"),
-                f.area(),
-            )
-        })?;
-        if event::poll(Duration::from_millis(100))?
-            && let Event::Key(k) = event::read()?
-            && k.code == KeyCode::Char('q')
-        {
-            return Ok(());
+        if refreshed.is_none_or(|t| t.elapsed() >= REFRESH) {
+            let mut next = data::snapshot(
+                db.as_deref(),
+                &skills_dir,
+                app.project.as_deref(),
+                app.ui.card_lines,
+            );
+            if let Some(ctx) = ctx.as_mut() {
+                for c in &mut next.cards {
+                    c.ctx_tokens = ctx.refresh(&c.member.session_id);
+                }
+            }
+            app.ui.keep_selection(&app.snap, &next);
+            app.snap = next;
+            refreshed = Some(Instant::now());
+        }
+        term.draw(|f| view::draw(f, &app.snap, &app.ui))?;
+        if !event::poll(Duration::from_millis(100))? {
+            continue;
+        }
+        let Event::Key(k) = event::read()? else {
+            continue;
+        };
+        if k.kind != KeyEventKind::Press {
+            continue;
+        }
+        match app::on_key(&mut app, k) {
+            Some(app::Effect::Quit) => return Ok(()),
+            Some(app::Effect::Settings) => {
+                app.ui.status_line = Some("settings aren't available yet".into());
+            }
+            Some(e) => {
+                let Some(db) = db.as_deref() else {
+                    app.ui.status_line = Some("global activity is off (XMCP_GLOBAL=0)".into());
+                    continue;
+                };
+                app.ui.status_line = Some(app::apply(&e, db, &skills_dir).unwrap_or_else(|e| e));
+                refreshed = None;
+            }
+            None => {}
         }
     }
 }
