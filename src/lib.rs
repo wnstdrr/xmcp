@@ -7,5 +7,6 @@ pub mod inject;
 pub mod mcp;
 pub mod pid;
 pub mod root;
+pub mod skills;
 pub mod store;
 pub mod text;
