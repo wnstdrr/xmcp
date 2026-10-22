@@ -30,6 +30,7 @@ macro_rules! str_enum {
 }
 
 mod agent_events;
+mod approvals;
 mod crew;
 mod events;
 mod locks;
@@ -38,6 +39,7 @@ mod messages;
 mod sessions;
 
 pub use agent_events::AgentEventRow;
+pub use approvals::Approval;
 pub use crew::{AgentStatus, CrewFilter, CrewMember};
 pub use events::{Agent, Event, EventDetail, EventKind};
 pub use locks::Lock;

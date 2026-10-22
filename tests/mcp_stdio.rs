@@ -135,6 +135,7 @@ async fn tools_roundtrip_and_log_events() {
         "skill_write",
         "skill_export",
         "agent_spawn",
+        "approve",
     ] {
         assert!(names.contains(&n.to_string()), "missing {n}");
     }
@@ -1083,4 +1084,82 @@ async fn agent_spawn_counts_depth_from_the_caller() {
         (m.parent.as_deref(), m.depth, m.ticket.as_deref()),
         (Some("top11111"), 1, Some("PREF-2"))
     );
+}
+
+fn approve_params() -> CallToolRequestParams {
+    let args = json!({"tool_name": "Write", "input": {"file_path": "a.txt", "content": "hi"}, "tool_use_id": "toolu_1"});
+    let Value::Object(m) = args else {
+        unreachable!()
+    };
+    CallToolRequestParams::new("approve").with_arguments(m)
+}
+
+#[tokio::test]
+async fn approval_round_trip() {
+    let (_d, proj, g) = proj_dir();
+    let c = connect_env(
+        &proj,
+        &g,
+        "a",
+        &[("CLAUDE_CODE_SESSION_ID", Some("aaaaaa11"))],
+    )
+    .await;
+    let peer = c.peer().clone();
+    let pending = tokio::spawn(async move { peer.call_tool(approve_params()).await.unwrap() });
+    let id = loop {
+        let p = Store::open_path(&g).unwrap().approvals_pending().unwrap();
+        if let Some(a) = p.first() {
+            break a.id;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let s = || {
+        Store::open_path(&g)
+            .unwrap()
+            .crew_get("aaaaaa11")
+            .unwrap()
+            .unwrap()
+            .status
+    };
+    assert_eq!(s(), AgentStatus::NeedsApproval);
+    Store::open_path(&g)
+        .unwrap()
+        .approval_decide(id, true, None)
+        .unwrap();
+    let r = pending.await.unwrap();
+    let v: Value = serde_json::from_str(&text(&r)).unwrap();
+    assert_eq!(
+        v,
+        json!({"behavior":"allow","updatedInput":{"file_path":"a.txt","content":"hi"}})
+    );
+    assert_eq!(s(), AgentStatus::Working);
+}
+
+#[tokio::test]
+async fn approval_times_out_to_deny() {
+    let (dir, proj, g) = proj_dir();
+    std::fs::write(
+        g.with_extension("toml"),
+        format!(
+            "[approval]\ntimeout_secs = 1\n[skills]\ndir = \"{}\"\n",
+            dir.path().join("skills").display()
+        ),
+    )
+    .unwrap();
+    let c = connect_env(
+        &proj,
+        &g,
+        "a",
+        &[("CLAUDE_CODE_SESSION_ID", Some("aaaaaa11"))],
+    )
+    .await;
+    let r = c.call_tool(approve_params()).await.unwrap();
+    let v: Value = serde_json::from_str(&text(&r)).unwrap();
+    assert_eq!(
+        v,
+        json!({"behavior":"deny","message":"no answer from the user in 1s"})
+    );
+    let s = Store::open_path(&g).unwrap();
+    assert!(s.approvals_pending().unwrap().is_empty());
+    assert_eq!(s.approval_get(1).unwrap().unwrap().status, "expired");
 }

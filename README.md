@@ -263,6 +263,20 @@ xmcp say @4f2b9c also log the uptime                   # talk to it
 xmcp agents -k @4f2b9c                                 # stop it
 ```
 
+### Approvals
+
+When an agent xmcp started needs permission (whatever your default permission
+mode would ask you), the prompt waits in xmcp instead of a terminal, and the
+agent shows as `needs_approval`:
+
+```sh
+xmcp approvals                 # pending prompts: #id @handle tool input
+xmcp approvals -a 3            # allow #3
+xmcp approvals -d 3 -m "use the staging DB"   # deny #3, telling the agent why
+```
+
+A prompt nobody answers within `approval.timeout_secs` (10 min) is denied.
+
 ## Skills
 
 Skills are shared across projects: one directory each under `~/.xmcp/skills`
@@ -332,6 +346,7 @@ xmcp skills -e greet        # copy it into this project's .claude/skills (-p for
 | `skill_write` | `name`, `description`, `instructions`, `script?`, `interpreter?`, `args?` | a draft that waits for your approval, and the command to approve it |
 | `skill_export` | `name` | copies a skill into the project's `.claude/skills` (only when you ask); never overwrites a skill xmcp didn't export |
 | `agent_spawn` | `task`, `ticket?` | `{"handle"}` of a new agent xmcp starts in this project; it reports back to you when it finishes |
+| `approve` | (internal) | the `--permission-prompt-tool` of agents xmcp starts; waits for `xmcp approvals` |
 
 ### Agents
 

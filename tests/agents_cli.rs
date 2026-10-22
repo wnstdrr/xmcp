@@ -143,3 +143,41 @@ fn skills_cli_lists_reviews_and_approves() {
         "{e}"
     );
 }
+
+#[test]
+fn approvals_cli_lists_and_decides() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = dir.path().join("global.db");
+    {
+        let mut s = Store::open_path(&g).unwrap();
+        s.crew_ensure("abcdef12", "/r/p", None).unwrap();
+        s.approval_request(
+            "abcdef12",
+            "Write",
+            &serde_json::json!({"file_path": "a.txt", "content": "hi"}),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_xmcp"))
+            .arg("approvals")
+            .args(args)
+            .env("XMCP_GLOBAL_DB", &g)
+            .env_remove("XMCP_GLOBAL")
+            .output()
+            .unwrap()
+    };
+    let l = String::from_utf8(run(&[]).stdout).unwrap();
+    assert!(l.starts_with("#1 @abcdef Write "), "{l}");
+    assert_eq!(
+        String::from_utf8(run(&["-a", "1"]).stdout).unwrap().trim(),
+        "allowed #1"
+    );
+    let again = run(&["-a", "1"]);
+    assert!(!again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("approval 1 is already allowed"));
+    assert_eq!(
+        String::from_utf8(run(&[]).stdout).unwrap().trim(),
+        "no pending approvals"
+    );
+}

@@ -54,6 +54,21 @@ enum Cmd {
         #[arg(short, long)]
         project: Option<PathBuf>,
     },
+    /// Permission prompts of agents xmcp started: list, allow or deny them
+    Approvals {
+        /// List pending prompts (the default)
+        #[arg(short, long)]
+        list: bool,
+        /// Allow one
+        #[arg(short, long, value_name = "ID", conflicts_with = "deny")]
+        allow: Option<i64>,
+        /// Deny one
+        #[arg(short, long, value_name = "ID")]
+        deny: Option<i64>,
+        /// Why (sent to the agent with --deny)
+        #[arg(short, long, requires = "deny")]
+        message: Option<String>,
+    },
     /// Show agents (Claude Code sessions) and their status
     Agents {
         /// List agents (the default)
@@ -115,6 +130,34 @@ fn hooks(action: HooksAction) -> anyhow::Result<()> {
             "already up to date"
         }
     );
+    Ok(())
+}
+
+fn approvals(allow: Option<i64>, deny: Option<i64>, message: Option<String>) -> anyhow::Result<()> {
+    use xmcp::store::Store;
+    let Some(db) = xmcp::root::global_db_from_env() else {
+        anyhow::bail!("global activity is off (XMCP_GLOBAL=0 or no HOME)")
+    };
+    let mut store = Store::open_path(&db)?;
+    if let Some(id) = allow {
+        store.approval_decide(id, true, None)?;
+        println!("allowed #{id}");
+        return Ok(());
+    }
+    if let Some(id) = deny {
+        store.approval_decide(id, false, message.as_deref())?;
+        println!("denied #{id}");
+        return Ok(());
+    }
+    let pending = store.approvals_pending()?;
+    if pending.is_empty() {
+        println!("no pending approvals");
+    }
+    for a in pending {
+        let input: String = a.input.to_string().chars().take(100).collect();
+        let who = a.handle.as_deref().unwrap_or(&a.session_id);
+        println!("#{} @{who} {} {input}", a.id, a.tool);
+    }
     Ok(())
 }
 
@@ -326,6 +369,13 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::Hooks { action } => hooks(action),
         Cmd::Say { project, text } => say(project, text),
+        // Listing is the default; `-l` names it explicitly.
+        Cmd::Approvals {
+            list: _,
+            allow,
+            deny,
+            message,
+        } => approvals(allow, deny, message),
         // Listing is the default; `-l` names it explicitly.
         Cmd::Skills {
             list: _,

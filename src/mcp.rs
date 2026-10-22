@@ -68,6 +68,14 @@ pub struct LockReleaseArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct NoArgs {}
 
+/// What Claude Code passes its `--permission-prompt-tool`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ApproveArgs {
+    pub tool_name: String,
+    pub input: serde_json::Value,
+    pub tool_use_id: Option<String>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SpawnArgs {
     /// What the new agent should do
@@ -651,6 +659,70 @@ impl XmcpServer {
             Ok(serde_json::json!({ "exported_to": out }))
         });
         to_result(r)
+    }
+
+    #[tool(
+        description = "Permission prompts for agents xmcp started; the user answers them with xmcp approvals.",
+        input_schema = schema::<ApproveArgs>()
+    )]
+    async fn approve(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        let r = async {
+            let a = parse::<ApproveArgs>(args)?;
+            let me = self.me()?;
+            let timeout = crate::config::load_default().approval.timeout_secs;
+            let id = {
+                let mut g = self.global()?;
+                let id = g.approval_request(&me.session_id, &a.tool_name, &a.input)?;
+                let why = format!("{} waits for xmcp approvals -a {id}", a.tool_name);
+                g.crew_set_status(&me.session_id, AgentStatus::NeedsApproval, Some(&why))?;
+                id
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+            let decision = loop {
+                let status = self
+                    .global()?
+                    .approval_get(id)?
+                    .map(|x| (x.status, x.reason));
+                match status {
+                    Some((s, reason)) if s != "pending" => break Some((s == "allowed", reason)),
+                    _ if std::time::Instant::now() >= deadline => break None,
+                    _ => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+                }
+            };
+            // An answer that lands just as the time runs out still counts.
+            let decision = match decision {
+                Some(d) => Some(d),
+                None if self.global()?.approval_expire(id).is_ok() => None,
+                None => self
+                    .global()?
+                    .approval_get(id)?
+                    .map(|x| (x.status == "allowed", x.reason)),
+            };
+            let reply = match decision {
+                Some((true, _)) => {
+                    serde_json::json!({ "behavior": "allow", "updatedInput": a.input })
+                }
+                Some((false, reason)) => serde_json::json!({
+                    "behavior": "deny",
+                    "message": match reason {
+                        Some(r) => format!("denied by the user: {r}"),
+                        None => "denied by the user".to_string(),
+                    },
+                }),
+                None => serde_json::json!({
+                    "behavior": "deny",
+                    "message": format!("no answer from the user in {timeout}s"),
+                }),
+            };
+            self.global()?
+                .crew_set_status(&me.session_id, AgentStatus::Working, None)?;
+            Ok::<_, StoreError>(reply.to_string())
+        }
+        .await;
+        Ok(match r {
+            Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(e.to_string())]),
+        })
     }
 
     #[tool(
