@@ -59,7 +59,7 @@
 1. **The history rewrite leaves a broken or half-rewritten repo:**
    - Both branch tips build and pass their tests.
    - No `view/` or `src/life/` path is reachable from any branch.
-   - The backup tags still reach the old commits.
+   - `archive/pre-rewrite` still reaches the old commits.
    - The untracked `docs/user/todos.md` is unchanged.
    - Test → Task 1 (`scripts/verify-rewrite.sh`).
 2. **A panic or error inside the TUI leaves the terminal raw or in the alternate screen.** Test → Task 3 (`restore_runs_on_drop_and_panic`).
