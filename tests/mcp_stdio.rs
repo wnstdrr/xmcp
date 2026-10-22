@@ -210,9 +210,20 @@ async fn tool_schemas_describe_arguments() {
     let props = w["properties"].as_object().unwrap();
     let mut names: Vec<&str> = props.keys().map(String::as_str).collect();
     names.sort();
-    assert_eq!(names, ["body", "id", "kind", "tags", "title"]);
+    assert_eq!(
+        names,
+        ["body", "id", "kind", "scope", "tags", "title", "to"]
+    );
     let all = w.to_string();
-    for needle in ["decision", "spec", "note", "Existing memory id to update"] {
+    for needle in [
+        "decision",
+        "spec",
+        "note",
+        "handoff",
+        "Existing memory id to update",
+        "only you, until your session ends",
+        "Handoff recipient handle",
+    ] {
         assert!(all.contains(needle), "{needle} missing from {all}");
     }
     let l = schema("memory_list").to_string();
