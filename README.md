@@ -84,7 +84,7 @@ Don't register both a user-scope and a project-scope `xmcp`: every session
 would start two servers.
 
 ```sh
-claude mcp add xmcp -- xmcp serve --project /abs/path/to/repo
+claude mcp add xmcp -- xmcp serve -p /abs/path/to/repo
 ```
 
 ### Install Locally
@@ -119,7 +119,7 @@ or `waiting for you` when Claude has finished its turn.
 cargo install --path view   # once: builds the viewer (Bevy; takes a few minutes)
 xmcp hooks install          # once: registers the hooks (see below)
 xmcp-view                   # every session, every project
-xmcp-view --project ~/code/myapp   # only sessions working under that directory
+xmcp-view -p ~/code/myapp         # only sessions working under that directory
 ```
 
 `xmcp hooks install` merges one entry per event into `~/.claude/settings.json`
@@ -197,11 +197,24 @@ world**. While the window has focus, the viewer's keys and pan/zoom are off.
 - **Glider (white)**: a read (`memory_get`, `memory_list`, `memory_search`) travelling back to the session.
 - **Decay**: an idle session's colony is never reseeded, so it dies out. Ended sessions dim, then disappear.
 
+### `xmcp agents`
+
+```sh
+xmcp agents            # agents running in this project (same as -l/--list)
+xmcp agents -p ~/code/app
+xmcp agents -a         # every project, ended agents included
+```
+
+```
+@4f2b9c   working        xmcp             fix auth
+@a71e03   blocked        xmcp             add locks — lock on src/mcp.rs
+```
+
 ## Project root resolution
 
 `serve` picks the project root as follows. The first match wins:
 
-1. `--project DIR`
+1. `-p/--project DIR`
 2. the `XMCP_PROJECT` env var
 3. the nearest ancestor of the cwd containing `.xmcp/` or `.git`
 4. the cwd

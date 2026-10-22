@@ -16,8 +16,20 @@ enum Cmd {
     /// Run the MCP server over stdio (one per agent)
     Serve {
         /// Project root (default: $XMCP_PROJECT, else nearest dir with .xmcp/ or .git, else cwd)
-        #[arg(long)]
+        #[arg(short, long)]
         project: Option<PathBuf>,
+    },
+    /// Show agents (Claude Code sessions) and their status
+    Agents {
+        /// List agents (the default)
+        #[arg(short, long)]
+        list: bool,
+        /// Project root (default: the project of the current directory)
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+        /// Every project, ended agents included
+        #[arg(short, long)]
+        all: bool,
     },
     /// Record a Claude Code hook event (reads hook JSON on stdin; prints nothing)
     Hook,
@@ -62,6 +74,44 @@ fn hooks(action: HooksAction) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn agents(project: Option<PathBuf>, all: bool) -> anyhow::Result<()> {
+    use xmcp::store::{CrewFilter, Store};
+    let Some(db) = xmcp::root::global_db_from_env() else {
+        anyhow::bail!("global activity is off (XMCP_GLOBAL=0 or no HOME)")
+    };
+    let project = if all {
+        None
+    } else {
+        let root = project_root(project)?;
+        Some(xmcp::root::canonical(&root).to_string_lossy().into_owned())
+    };
+    let crew = Store::open_path(&db)?.crew_list(&CrewFilter {
+        project,
+        status: None,
+        all,
+    })?;
+    if crew.is_empty() {
+        println!("no agents");
+    }
+    for m in crew {
+        let name = std::path::Path::new(&m.project)
+            .file_name()
+            .map_or(m.project.clone(), |n| n.to_string_lossy().into_owned());
+        let reason = m
+            .status_reason
+            .map(|r| format!(" — {r}"))
+            .unwrap_or_default();
+        println!(
+            "@{:<8} {:<14} {:<16} {}{reason}",
+            m.handle,
+            m.status.as_str(),
+            name,
+            m.task.as_deref().unwrap_or("-")
+        );
+    }
+    Ok(())
+}
+
 fn project_root(flag: Option<PathBuf>) -> anyhow::Result<PathBuf> {
     let env = std::env::var_os(xmcp::root::ENV_VAR).map(PathBuf::from);
     let cwd = std::env::current_dir()?;
@@ -91,6 +141,12 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Hooks { action } => hooks(action),
+        // Listing is the only action so far; `-l` names it explicitly.
+        Cmd::Agents {
+            list: _,
+            project,
+            all,
+        } => agents(project, all),
         Cmd::View => {
             println!("The graphical viewer is a separate binary:");
             println!("  cargo install --path view   # from the xmcp repo");
