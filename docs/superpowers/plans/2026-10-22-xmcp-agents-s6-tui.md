@@ -9,8 +9,9 @@
 - The Game of Life and Bevy are erased from the whole git history.
 
 **Architecture:**
-- **History:** `git filter-branch` removes `view/`, `src/life/`, the old `src/tui/`, `benches/life.rs` and the Bevy spec and plan from every commit on `master`, `feat/agents` and `feat/slice1-memory-tui`. In each commit it also drops `pub mod life;` / `pub mod tui;` from `src/lib.rs`, and the `view` member and `life` bench from `Cargo.toml`. Backup tags are made first.
+- **History:** `git filter-branch` removes `view/`, `src/life/`, the old `src/tui/`, `benches/life.rs` and the Bevy spec and plan, and the slice 1 memory TUI spec and plan from every commit on `master`, `feat/agents` and `feat/slice1-memory-tui`. In each commit it also drops `pub mod life;` / `pub mod tui;` from `src/lib.rs`, and the `view` member and `life` bench from `Cargo.toml`. The archive branch is made first.
 - **New branch:** `feat/tui`, from the rewritten `feat/agents`.
+- **Archive:** the old history (Life, Bevy and the slice 1 memory TUI docs) is kept whole on a new branch, `archive/pre-rewrite`, and erased from `master`, `feat/agents` and `feat/slice1-memory-tui`.
 - **The dashboard** is a `tui` module in the `xmcp` binary (no separate crate). It's built from:
   - **`tui::data`:** a pure snapshot of agents, conversations, the feed, approvals and drafts, read from the global DB and the skills directory every 500 ms
   - **`tui::view`:** pure Ratatui rendering of a snapshot plus UI state, tested with `TestBackend`
@@ -29,7 +30,7 @@
 ## Global Constraints
 
 - Commits: conventional style (`feat: …`), **no `Co-Authored-By` or any other trailer**, local only, never push.
-- **The history rewrite runs once,** after these backup tags exist: `pre-rewrite/master`, `pre-rewrite/feat-agents`, `pre-rewrite/feat-slice1-memory-tui`. Nothing is garbage-collected, so the tags keep the old history recoverable.
+- **The history rewrite runs once,** after the branch `archive/pre-rewrite` points at the old `feat/agents` tip. Old `master` and `feat/slice1-memory-tui` are its ancestors, so it holds all old history. The archive is never rewritten, and nothing is garbage-collected.
   - Intermediate commits from before the old TUI was dropped may not build after the rewrite; both branch tips must build and pass their tests.
   - The untracked `docs/user/` is never touched or committed.
 - **Cards:**
@@ -47,7 +48,7 @@
   - `i`: chat; `Esc`: leave chat or a prompt
   - `n`: new agent (a prompt asks for the task); `x`: stop the selected agent (spawned only; asks `y/n`)
   - `a`/`d`: allow or deny the selected approval, or approve or reject the selected draft. A deny asks for an optional reason.
-  - `e`: edit `~/.xmcp/config.toml` in `$EDITOR` (default `vi`), suspending the TUI
+  - `s`: the settings form for `~/.xmcp/config.toml` (Task 8)
   - `/`: filter agents and feed lines by words (the old viewer's dmenu-style match)
   - `q` or `Ctrl-c`: quit
 - The terminal is always restored (raw mode off, alternate screen left), including after a panic.
@@ -77,7 +78,7 @@
 
 **Interfaces:**
 - Produces: the rewritten branches plus `feat/tui`, from which every later task works.
-- The files that exist only in the old history are read from `pre-rewrite/feat-agents` by Task 3: `view/src/context.rs` and `view/src/search.rs`.
+- The files that exist only in the old history are read from `archive/pre-rewrite` by Task 3: `view/src/context.rs` and `view/src/search.rs`.
 
 - [ ] **Step 1: Write `strip_cargo.py`** (it reads a `Cargo.toml` on stdin and writes it to stdout):
   - `members = [".", "view"]` → `members = ["."]`
@@ -92,13 +93,17 @@
 set -euo pipefail
 cd /Users/cc/repository/xmcp
 git diff --quiet && git diff --cached --quiet          # tracked tree must be clean
-for b in master feat/agents feat/slice1-memory-tui; do git tag "pre-rewrite/${b//\//-}" "$b"; done
+git merge-base --is-ancestor master feat/agents
+git merge-base --is-ancestor feat/slice1-memory-tui feat/agents
+git branch archive/pre-rewrite feat/agents             # all old history, never rewritten
 strip="$(cd "$(dirname "$0")" && pwd)/strip_cargo.py"
 export strip
 git filter-branch -f --prune-empty --index-filter '
   git rm -r -q --cached --ignore-unmatch view src/life src/tui benches/life.rs \
     docs/superpowers/plans/2026-10-14-xmcp-bevy-view.md \
-    docs/superpowers/specs/2026-10-14-xmcp-bevy-view-design.md
+    docs/superpowers/specs/2026-10-14-xmcp-bevy-view-design.md \
+    docs/superpowers/plans/2026-10-14-xmcp-slice1-memory-tui.md \
+    docs/superpowers/specs/2026-10-14-xmcp-memory-tui-design.md
   if git cat-file -e "$GIT_COMMIT:src/lib.rs" 2>/dev/null; then
     b=$(git show "$GIT_COMMIT:src/lib.rs" | grep -vE "^pub mod (life|tui);" | git hash-object -w --stdin)
     git update-index --cacheinfo 100644,"$b",src/lib.rs
@@ -113,11 +118,11 @@ git checkout -q feat/agents
 git checkout -q -b feat/tui
 ```
 
-  Attribute lines on `pub mod life` in old commits, if any, are found by checking `git show pre-rewrite/master:src/lib.rs` before running; widen the `grep -vE` if needed.
+  Attribute lines on `pub mod life` in old commits, if any, are found by checking `git show archive/pre-rewrite:src/lib.rs` before running; widen the `grep -vE` if needed.
 
 - [ ] **Step 3: Write `verify-rewrite.sh`.** It fails (non-zero) unless all of these hold:
-  - `git log master feat/agents feat/tui --name-only --format=` lists no `view/`, `src/life/`, `src/tui/` or `benches/life.rs` path.
-  - `git rev-parse pre-rewrite/feat-agents:view/src/context.rs` resolves.
+  - `git log master feat/agents feat/tui --name-only --format=` lists no `view/`, `src/life/`, `src/tui/`, `benches/life.rs`, `*bevy*` or `*memory-tui*` path.
+  - `git rev-parse archive/pre-rewrite:view/src/context.rs` resolves, and `git log --oneline archive/pre-rewrite | wc -l` equals the old `feat/agents` count.
   - `git status --porcelain` shows only `?? docs/user/` (plus ignored files).
   - `cargo test --workspace -q` passes on `feat/tui`, and on `master` too, checked out in a temporary worktree under the scratchpad (`git worktree add … master`, then removed).
 
@@ -181,7 +186,7 @@ git commit -m "chore: remove the viewer; dashboard becomes a terminal UI"
 - Produces:
   - `tui::term::Guard`: `Guard::enter() -> io::Result<(Guard, Terminal<CrosstermBackend<Stdout>>)>` enables raw mode and the alternate screen. Its `Drop` disables both, and `Guard::install_panic_hook()` restores the terminal before the default panic message.
   - `tui::term::restore_fns`, for tests: `pub(crate) fn restore(w: &mut impl Write) -> io::Result<()>`, which writes the leave-alternate-screen and show-cursor sequences.
-  - `tui::text::matches(query: &str, line: &str) -> bool`: ported verbatim from `pre-rewrite/feat-agents:view/src/search.rs` (`git show …`), with its unit tests. The old Bevy search struct is not ported.
+  - `tui::text::matches(query: &str, line: &str) -> bool`: ported verbatim from `archive/pre-rewrite:view/src/search.rs` (`git show …`), with its unit tests. The old Bevy search struct is not ported.
   - `tui::context::{ContextWatch, format_tokens, projects_dir}`: ported from `view/src/context.rs` with its tests; Bevy types replaced by plain `std` types.
   - `tui::run(project: Option<PathBuf>, headless: bool) -> anyhow::Result<()>`: for now it draws an empty frame with the title `xmcp` and quits on `q`.
 
@@ -206,7 +211,7 @@ fn restore_runs_on_drop_and_panic() {
 Run: `cargo test -p xmcp --lib tui::`
 Expected: compile errors.
 
-- [ ] **Step 3: Implement and port.** Copy the old files' logic with `git show pre-rewrite/feat-agents:view/src/search.rs` and `…/context.rs`, keeping their tests.
+- [ ] **Step 3: Implement and port.** Copy the old files' logic with `git show archive/pre-rewrite:view/src/search.rs` and `…/context.rs`, keeping their tests.
 
 - [ ] **Step 4: Run the tests and check they pass**
 
@@ -401,7 +406,7 @@ git commit -m "feat(tui): agent cards stack; the selected one previews its conve
     - **Below:** the feed: `{HH:MM} {from} → {to}: {body}` (`from`/`to` as in `inject::render`), newest at the bottom.
     - **Bottom:** the input line, when chatting.
   - `pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Effect>`: pure. It updates `Ui` and returns what to do.
-  - `pub enum Effect { Send { to: Option<String>, project: String, body: String }, Spawn { project: String, task: String }, Kill(String), Approve(i64, bool, Option<String>), Draft(String, bool), EditConfig, Quit }`
+  - `pub enum Effect { Send { to: Option<String>, project: String, body: String }, Spawn { project: String, task: String }, Kill(String), Approve(i64, bool, Option<String>), Draft(String, bool), Settings, Quit }`
   - `pub struct App { pub ui: Ui, pub snap: Snapshot, pub project: Option<String> }`
   - `pub fn apply(effect: &Effect, db: &Path, skills_dir: &Path) -> Result<String, String>`: calls `apply_with_socket(effect, db, skills_dir, &daemon::socket_path())`.
   - `pub fn apply_with_socket(…, sock: &Path) -> Result<String, String>`: runs `Send` against the store and returns `sent to @h` / `sent to all in {project}`. The other effects arrive in Task 7. Tests call it with an explicit socket, so no process env is mutated.
@@ -474,12 +479,12 @@ git commit -m "feat(tui): project feed, needs-you list and chat"
     - **`Draft(name, ok)`:** `approve`/`reject` → `approved {name}` / `rejected {name}`
     - **Errors** come back as `Err(one line)` and go to `ui.status_line`.
     - Daemon calls block on a small `tokio` runtime made once in `run`.
-  - **Keys:** `n` → `Input::NewTask` → Enter → `Spawn { project: the selected agent's project, or the `-p`/cwd project }`. `x` on a spawned card → `Input::Confirm(Kill)` → `y`. `a`/`d` on Needs (`d` on an approval → `Input::DenyReason`). `e` → `EditConfig`. `/` → filter mode. `q` → `Quit`.
+  - **Keys:** `n` → `Input::NewTask` → Enter → `Spawn { project: the selected agent's project, or the `-p`/cwd project }`. `x` on a spawned card → `Input::Confirm(Kill)` → `y`. `a`/`d` on Needs (`d` on an approval → `Input::DenyReason`). `s` → `Settings`. `/` → filter mode. `q` → `Quit`.
   - **`run`:**
     1. Terminal guard.
     2. Every 500 ms, `snapshot(…)` + `keep_selection`; crossterm `poll(100ms)` for keys.
     3. `apply` the effects.
-    4. `EditConfig`: leave the alternate screen, run `$EDITOR` (default `vi`) on `config::config_path()`, re-enter.
+    4. `Settings`: opens the settings form (Task 8).
     5. Redraw on change.
 
 - [ ] **Step 1: Write the failing tests**
@@ -545,7 +550,91 @@ git commit -m "feat(tui): start/stop agents, answer approvals, approve drafts, e
 
 ---
 
-### Task 8: Headless mode, and the README
+### Task 8: Settings form
+
+**Files:**
+- Create: `src/tui/settings.rs`
+- Modify: `src/config.rs` (`save`), `src/tui/state.rs`, `src/tui/view.rs`, `src/tui/app.rs`
+
+**Interfaces:**
+- Consumes: `config::{Config, load, config_path}`, Task 6/7's `on_key`/`draw`.
+- Produces:
+  - `config::save(path: &Path, cfg: &Config) -> std::io::Result<()>`: `toml::to_string_pretty`, creating the parent directory, written atomically (temp file + rename). Comments in a hand-written file are not kept; the form says so on first save.
+  - `pub enum Kind { Int, Bool, Text, List }`
+  - `pub struct Field { pub section: &'static str, pub key: &'static str, pub kind: Kind, pub help: &'static str, pub get: fn(&Config) -> String, pub set: fn(&mut Config, &str) -> Result<(), String> }`
+  - `pub fn fields() -> Vec<Field>`: one per leaf of `Config`, in file order (agents, commits, locks, messages, approval, skills, daemon, stream).
+    - **Validation** (exact errors): Int → `"{key} must be a whole number"`; `max_running` and `max_depth` → `"{key} must be at least 1"` when 0 (`inject_max_chars` accepts 0, which turns delivery off); List → comma-separated, trimmed, non-empty items; `ticket_pattern` → must compile as a regex (`"ticket_pattern is not a valid regex: …"`).
+  - `Ui` gains `settings: Option<SettingsUi { selected: usize, editing: Option<String>, cfg: Config, path: PathBuf, notice: Option<String> }>`.
+  - **Keys in the form:**
+    - `j`/`k` move between fields.
+    - `Enter` edits, then `Enter` validates and saves (or shows the error and keeps editing); `Esc` cancels the edit.
+    - `Space` toggles a Bool and saves.
+    - `s` or `Esc` (not editing) closes.
+  - **Rendering:** a full-screen box titled `settings — <path>`. One row per field (`[{section}] {key:<18} {value}`), the selected one highlighted, its `help` underneath. The footer says `saved` / the error / `the daemon uses new values after it restarts (it exits when idle)`.
+
+- [ ] **Step 1: Write the failing tests**
+
+```rust
+// src/tui/settings.rs
+#[test]
+fn every_config_key_has_a_field() {
+    let leaves: usize = toml::Value::try_from(Config::default()).unwrap().as_table().unwrap()
+        .values().map(|t| t.as_table().unwrap().len()).sum();
+    assert_eq!(fields().len(), leaves);
+}
+
+#[test]
+fn set_validates_and_get_reads_back() {
+    let mut c = Config::default();
+    let f = |k: &str| fields().into_iter().find(|f| f.key == k).unwrap();
+    assert_eq!((f("max_running").set)(&mut c, "x").unwrap_err(), "max_running must be a whole number");
+    assert_eq!((f("max_running").set)(&mut c, "0").unwrap_err(), "max_running must be at least 1");
+    (f("max_running").set)(&mut c, "4").unwrap();
+    assert_eq!((f("max_running").get)(&c), "4");
+    (f("interpreters").set)(&mut c, "bash, python3 ,node").unwrap();
+    assert_eq!(c.skills.interpreters, ["bash", "python3", "node"]);
+    assert!((f("ticket_pattern").set)(&mut c, "([").unwrap_err().starts_with("ticket_pattern is not a valid regex"));
+    (f("inject_max_chars").set)(&mut c, "0").unwrap();   // 0 = off
+}
+
+#[test]
+fn form_edits_save_to_the_file() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("config.toml");
+    let mut app = app_with(Snapshot::default());
+    open_settings(&mut app, &path);                       // the `s` key, with a given path
+    // first field is agents.max_running (8): Enter, Backspace, 3, Enter
+    on_key(&mut app, enter()); on_key(&mut app, backspace()); on_key(&mut app, key('3')); on_key(&mut app, enter());
+    assert_eq!(config::load(&path).0.agents.max_running, 3);
+    let out = render(&app.snap, &app.ui, 100, 30);
+    assert!(out.contains("[agents] max_running") && out.contains("saved"), "{out}");
+}
+```
+
+  - Plus a `config.rs` test: `save` then `load` round-trips a changed `Config`.
+
+- [ ] **Step 2: Run them and check they fail**
+
+Run: `cargo test -p xmcp --lib settings; cargo test -p xmcp --lib config::`
+Expected: compile errors.
+
+- [ ] **Step 3: Implement `config::save`, `settings.rs`, and the form's state, keys and rendering**
+
+- [ ] **Step 4: Run the tests and check they pass**
+
+Run: `cargo test --workspace`
+Expected: all pass.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/config.rs src/tui
+git commit -m "feat(tui): settings form for ~/.xmcp/config.toml"
+```
+
+---
+
+### Task 9: Headless mode, and the README
 
 **Files:**
 - Create: `src/tui/headless.rs`
@@ -608,11 +697,11 @@ git commit -m "feat(tui): headless mode prints the feed and takes commands"
 
 ## Departures from the spec (decided while planning, from your instructions)
 
-- **No Game of Life, no Bevy:** both are erased from history, and the dashboard is a Ratatui TUI inside the `xmcp` binary (`xmcp tui`), not a separate `xmcp-view` crate. Life-only spec items are dropped: the menu between dashboard and Life, message gliders, and the puff on skill use.
+- **No Game of Life, no Bevy:** both are erased from history (kept on `archive/pre-rewrite`, together with the slice 1 memory TUI docs), and the dashboard is a Ratatui TUI inside the `xmcp` binary (`xmcp tui`), not a separate `xmcp-view` crate. Life-only spec items are dropped: the menu between dashboard and Life, message gliders, and the puff on skill use.
 - **Agents are a card stack** (the selected card expands with a live preview) rather than a left list plus a center conversation pane.
-- **Settings:** `e` opens `~/.xmcp/config.toml` in `$EDITOR`, in place of a settings tab with form fields (my call: far less code; the file has comments and few keys).
+- **Settings are a full-screen form** (`s`) that saves `~/.xmcp/config.toml` on each change; comments in a hand-edited file are not kept.
 - **Headless mode is `xmcp tui -H`,** not `xmcp-view -H`.
-- **Ported from the old viewer** (via the backup tag): the word-filter match and Claude context sizes on cards. Everything else in the viewer (camera, Life, settings UI) is dropped.
+- **Ported from the old viewer** (via `archive/pre-rewrite`): the word-filter match and Claude context sizes on cards. Everything else in the viewer (camera, Life, settings UI) is dropped.
 
 ## Done when
 
@@ -620,5 +709,6 @@ git commit -m "feat(tui): headless mode prints the feed and takes commands"
   - the rewrite check passes
   - `cargo test --workspace` passes on `feat/tui`
   - no Life or Bevy paths are reachable from any branch
+- `archive/pre-rewrite` holds the old history unchanged.
 - `xmcp tui` shows the agents of a real session (hooks installed) as a card stack and previews the selected one live; chat, approvals, drafts, start and stop all work from it.
 - `xmcp tui -H` prints the same activity to a plain terminal.
