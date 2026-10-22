@@ -54,6 +54,21 @@ pub struct MsgInboxArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct LockArgs {
+    /// Files to lock, relative to the project root (or absolute)
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LockReleaseArgs {
+    /// Files to release (default: all of yours)
+    pub paths: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct NoArgs {}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct AgentStatusArgs {
     /// blocked, waiting or working
     pub status: AgentStatus,
@@ -357,6 +372,61 @@ impl XmcpServer {
             let me = self.me()?;
             self.global()?
                 .crew_set_status(&me.session_id, a.status, a.reason.as_deref())
+        });
+        to_result(r)
+    }
+
+    /// `paths` relative to `me`'s project root; one outside it is an error.
+    fn rel_paths(me: &CrewMember, paths: &[String]) -> Result<Vec<String>, StoreError> {
+        let root = Path::new(&me.project);
+        paths
+            .iter()
+            .map(|p| {
+                crate::root::rel_path(root, root, p)
+                    .ok_or_else(|| StoreError::Invalid(format!("{p} is outside the project")))
+            })
+            .collect()
+    }
+
+    #[tool(
+        description = "Lock files before editing them another way (Bash, scripts). Edits through Edit/Write lock automatically. All or nothing; names the holder on conflict.",
+        input_schema = schema::<LockArgs>()
+    )]
+    async fn lock_acquire(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        let r = parse::<LockArgs>(args).and_then(|a| {
+            let me = self.me()?;
+            let paths = Self::rel_paths(&me, &a.paths)?;
+            let stale = crate::config::load_default().locks.stale_secs;
+            self.global()?
+                .lock_acquire(&me.project, &me.session_id, &paths, stale)
+        });
+        to_result(r)
+    }
+
+    #[tool(
+        description = "Release your file locks (all of them if paths is omitted).",
+        input_schema = schema::<LockReleaseArgs>()
+    )]
+    async fn lock_release(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        let r = parse::<LockReleaseArgs>(args).and_then(|a| {
+            let me = self.me()?;
+            let paths = a.paths.map(|p| Self::rel_paths(&me, &p)).transpose()?;
+            let n = self
+                .global()?
+                .lock_release(&me.project, &me.session_id, paths.as_deref())?;
+            Ok(serde_json::json!({ "released": n }))
+        });
+        to_result(r)
+    }
+
+    #[tool(
+        description = "Files locked in this project and who holds them.",
+        input_schema = schema::<NoArgs>()
+    )]
+    async fn lock_list(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        let r = parse::<NoArgs>(args).and_then(|_| {
+            let project = self.me().map_or(self.project.clone(), |m| m.project);
+            self.global()?.lock_list(&project)
         });
         to_result(r)
     }

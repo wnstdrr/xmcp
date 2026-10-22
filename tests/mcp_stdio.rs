@@ -106,6 +106,9 @@ async fn tools_roundtrip_and_log_events() {
         "agent_status",
         "msg_send",
         "msg_inbox",
+        "lock_acquire",
+        "lock_release",
+        "lock_list",
     ] {
         assert!(names.contains(&n.to_string()), "missing {n}");
     }
@@ -749,4 +752,43 @@ async fn live_private_memory_hidden_across_project_keys() {
     );
     let r = call(&b, "memory_get", json!({"id": p["id"]})).await;
     assert_eq!(r.is_error, Some(true), "{}", text(&r));
+}
+
+#[tokio::test]
+async fn lock_tools_roundtrip_and_conflict() {
+    let (_d, proj, g) = proj_dir();
+    let a = connect_env(
+        &proj,
+        &g,
+        "a",
+        &[("CLAUDE_CODE_SESSION_ID", Some("aaaaaa11"))],
+    )
+    .await;
+    let b = connect_env(
+        &proj,
+        &g,
+        "b",
+        &[("CLAUDE_CODE_SESSION_ID", Some("bbbbbb11"))],
+    )
+    .await;
+    json_of(&call(&a, "lock_acquire", json!({"paths": ["src/a.rs"]})).await);
+    let r = call(&b, "lock_acquire", json!({"paths": ["src/a.rs"]})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("locked by @aaaaaa"), "{}", text(&r));
+    let l = json_of(&call(&b, "lock_list", json!({})).await);
+    assert_eq!(
+        (l[0]["path"].as_str(), l[0]["holder_handle"].as_str()),
+        (Some("src/a.rs"), Some("aaaaaa"))
+    );
+    assert_eq!(
+        json_of(&call(&a, "lock_release", json!({})).await)["released"],
+        1
+    );
+    json_of(&call(&b, "lock_acquire", json!({"paths": ["src/a.rs"]})).await);
+    assert_eq!(
+        call(&b, "lock_acquire", json!({"paths": ["/etc/hosts"]}))
+            .await
+            .is_error,
+        Some(true)
+    );
 }

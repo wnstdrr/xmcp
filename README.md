@@ -253,6 +253,9 @@ xmcp say -p ~/code/app freeze deploys        # every agent in another project
 | `agent_status` | `status` (`blocked`\|`waiting`\|`working`), `reason?` | your updated agent |
 | `msg_send` | `body`, `to?` (handle) | the message; without `to` it goes to every agent in the project |
 | `msg_inbox` | `unread_only?` (default true), `limit?` (default 20, max 100) | your messages oldest first, marked read |
+| `lock_acquire` | `paths` (relative to the project, or absolute) | your locks; all or nothing, error names the holder (edits through Edit/Write lock automatically) |
+| `lock_release` | `paths?` (default all of yours) | `{"released": n}` |
+| `lock_list` | — | the project's locks and their holders |
 
 ### Agents
 
