@@ -304,6 +304,105 @@ pub fn reject(dir: &Path, name: &str) -> Result<(), String> {
     std::fs::remove_dir_all(draft).map_err(io_err)
 }
 
+/// Skills shipped with xmcp: (name, [(file, contents)]), by name.
+const STARTERS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "code-review",
+        &[
+            ("SKILL.md", include_str!("../skills/code-review/SKILL.md")),
+            ("run.sh", include_str!("../skills/code-review/run.sh")),
+        ],
+    ),
+    (
+        "java-lts",
+        &[
+            ("SKILL.md", include_str!("../skills/java-lts/SKILL.md")),
+            ("run.sh", include_str!("../skills/java-lts/run.sh")),
+        ],
+    ),
+    (
+        "postgresql",
+        &[("SKILL.md", include_str!("../skills/postgresql/SKILL.md"))],
+    ),
+    (
+        "shell-scripting",
+        &[
+            (
+                "SKILL.md",
+                include_str!("../skills/shell-scripting/SKILL.md"),
+            ),
+            ("run.sh", include_str!("../skills/shell-scripting/run.sh")),
+        ],
+    ),
+    (
+        "write-a-skill",
+        &[("SKILL.md", include_str!("../skills/write-a-skill/SKILL.md"))],
+    ),
+];
+
+/// Install each shipped skill once (tracked in `.installed`), so a starter
+/// you edit or delete is never overwritten or brought back. Returns the
+/// names written now.
+pub fn ensure_starters(dir: &Path) -> std::io::Result<Vec<String>> {
+    let record = dir.join(".installed");
+    let done = std::fs::read_to_string(&record).unwrap_or_default();
+    let done: Vec<&str> = done.lines().collect();
+    let (mut written, mut seen) = (vec![], vec![]);
+    for (name, files) in STARTERS {
+        if done.contains(name) {
+            continue;
+        }
+        let target = dir.join(name);
+        if !target.exists() {
+            std::fs::create_dir_all(&target)?;
+            for (file, text) in *files {
+                std::fs::write(target.join(file), text)?;
+            }
+            written.push(name.to_string());
+        }
+        seen.push(*name);
+    }
+    if !seen.is_empty() {
+        std::fs::create_dir_all(dir)?;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&record)?;
+        use std::io::Write;
+        for name in seen {
+            writeln!(f, "{name}")?;
+        }
+    }
+    Ok(written)
+}
+
+/// Copy `s` into `dest_root/<name>` (a project's `.claude/skills`) as a
+/// Claude Code skill: name and description only, plus how to run its script.
+pub fn export(s: &Skill, dest_root: &Path) -> std::io::Result<PathBuf> {
+    let out = dest_root.join(&s.name);
+    std::fs::create_dir_all(&out)?;
+    let mut md = format!(
+        "---\nname: {}\ndescription: {}\n---\n{}",
+        s.name,
+        s.description,
+        s.instructions.trim_end()
+    );
+    if let Some((interp, file)) = s.run.as_deref().and_then(|r| r.split_once(' ')) {
+        let file = file.trim();
+        md.push_str(&format!(
+            "\n\nRun it with: `{interp} .claude/skills/{}/{file}`",
+            s.name
+        ));
+        if let Some(args) = &s.args {
+            md.push_str(&format!(" {args}"));
+        }
+        std::fs::copy(s.dir.join(file), out.join(file))?;
+    }
+    md.push('\n');
+    std::fs::write(out.join("SKILL.md"), md)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,6 +546,92 @@ mod tests {
                 .unwrap_err()
                 .contains("ruby is not allowed")
         );
+    }
+
+    #[test]
+    fn starter_skills_install_once() {
+        let d = tempfile::tempdir().unwrap();
+        let first = ensure_starters(d.path()).unwrap();
+        assert_eq!(
+            first,
+            [
+                "code-review",
+                "java-lts",
+                "postgresql",
+                "shell-scripting",
+                "write-a-skill"
+            ]
+        );
+        let (skills, broken) = load(d.path());
+        assert!(broken.is_empty(), "{broken:?}");
+        assert_eq!(skills.len(), 5);
+        // your edit survives; your delete sticks
+        let edited = SAMPLE.replace("run-tests", "code-review");
+        std::fs::write(d.path().join("code-review/SKILL.md"), &edited).unwrap();
+        std::fs::remove_dir_all(d.path().join("postgresql")).unwrap();
+        assert!(ensure_starters(d.path()).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("code-review/SKILL.md")).unwrap(),
+            edited
+        );
+        assert!(!d.path().join("postgresql").exists());
+    }
+
+    #[test]
+    fn starter_scripts_run() {
+        let d = tempfile::tempdir().unwrap();
+        ensure_starters(d.path()).unwrap();
+        let (skills, _) = load(d.path());
+        let run = |name: &str, extra: &str| {
+            let s = skills.iter().find(|s| s.name == name).unwrap();
+            let cmd = format!(
+                "{} {extra}",
+                run_command(s, &["bash".into()]).unwrap().unwrap()
+            );
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&cmd)
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .output()
+                .unwrap()
+        };
+        let out = run("code-review", "HEAD~1");
+        assert!(out.status.success() && !out.stdout.is_empty(), "{out:?}");
+        // shell-scripting flags a broken script and passes a good one
+        let bad = d.path().join("bad.sh");
+        std::fs::write(&bad, "if then\n").unwrap();
+        assert!(
+            !run("shell-scripting", bad.to_str().unwrap())
+                .status
+                .success()
+        );
+        let good = d.path().join("good.py");
+        std::fs::write(&good, "print('ok')\n").unwrap();
+        let out = run("shell-scripting", good.to_str().unwrap());
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("ok: 1 files"),
+            "{out:?}"
+        );
+        assert!(run("java-lts", "").status.success()); // reports even without a JDK
+    }
+
+    #[test]
+    fn export_writes_claude_skill_with_relative_run() {
+        let d = tempfile::tempdir().unwrap();
+        put(d.path(), "skills/run-tests/SKILL.md", SAMPLE);
+        put(d.path(), "skills/run-tests/run.sh", "echo ok");
+        let (skills, _) = load(&d.path().join("skills"));
+        let out = export(&skills[0], &d.path().join("proj/.claude/skills")).unwrap();
+        let md = std::fs::read_to_string(out.join("SKILL.md")).unwrap();
+        assert!(
+            md.starts_with("---\nname: run-tests\ndescription: Run tests, print failures\n---\n"),
+            "{md}"
+        );
+        assert!(
+            md.contains("Run it with: `bash .claude/skills/run-tests/run.sh` [filter]"),
+            "{md}"
+        );
+        assert!(out.join("run.sh").exists());
     }
 
     #[test]
