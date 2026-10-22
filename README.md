@@ -137,6 +137,13 @@ moved. Run it again after moving or reinstalling `xmcp` somewhere else.
   messages to Claude's context (at most `messages.inject_max_chars`, default
   4000, from `~/.xmcp/config.toml`; the rest wait for `msg_inbox`). That is the
   only time it prints anything.
+- Each `Edit`, `MultiEdit`, `Write` or `NotebookEdit` locks its file for that
+  agent (per project). An edit to a file another running agent holds is blocked
+  with `src/a.rs locked by @abc123; message them or work elsewhere`, and that
+  agent shows as `blocked`. Locks go when the holder finishes, ends, or has been
+  idle for `locks.stale_secs` (default 900). Edits made through Bash (`sed`,
+  formatters) are not locked; agents call `lock_acquire` first.
+- Agents started by xmcp can't `git push`; sessions you start can.
 - `xmcp hook` never fails a session. Prompts and Claude's
   final reply each turn (first line, truncated) are stored in plain text in
   `~/.xmcp/global.db`; set `XMCP_HOOK_PROMPTS=0` to store `(prompt hidden)` /

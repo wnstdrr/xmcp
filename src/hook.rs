@@ -1,8 +1,9 @@
 //! `xmcp hook`: turn Claude Code hook payloads into session updates in the global DB.
-//! Never fails. Writes stdout (which reaches Claude's context) only on
-//! `UserPromptSubmit` with unread messages, as `additionalContext` JSON.
+//! Never fails. Writes stdout (which reaches Claude) only as one JSON object:
+//! unread messages on `UserPromptSubmit`, or a `PreToolUse` deny (a file another
+//! agent holds, or a push by an agent xmcp started).
 
-use crate::store::{SessionKind, SessionUpdate, Store};
+use crate::store::{AgentStatus, SessionKind, SessionUpdate, Store};
 use crate::text::truncate;
 use serde::Deserialize;
 use serde_json::Value;
@@ -235,10 +236,77 @@ pub fn run() {
             eprintln!("xmcp hook: {e}");
         }
     }
-    let name = serde_json::from_str::<HookInput>(&input).map(|h| h.hook_event_name);
-    let inject = name.is_ok_and(|n| EVENTS.iter().any(|e| e.name == n && e.inject));
-    if inject && let Err(e) = deliver(&mut store, &updates[0].session_id) {
+    let Ok(h) = serde_json::from_str::<HookInput>(&input) else {
+        return;
+    };
+    if h.hook_event_name == "PreToolUse"
+        && let (Some(key), Some(tool)) = (&root, &h.tool_name)
+    {
+        let cfg = crate::config::load_default();
+        let input = h.tool_input.clone().unwrap_or(Value::Null);
+        let (root, cwd) = (Path::new(key), Path::new(&h.cwd));
+        if let Some(reason) = guard(&mut store, &h.session_id, root, cwd, tool, &input, &cfg) {
+            let out = serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason,
+                }
+            });
+            println!("{out}");
+        }
+    }
+    let inject = EVENTS
+        .iter()
+        .any(|e| e.name == h.hook_event_name && e.inject);
+    if inject && let Err(e) = deliver(&mut store, &h.session_id) {
         eprintln!("xmcp hook: delivering messages: {e}");
+    }
+}
+
+const EDIT_TOOLS: [&str; 4] = ["Edit", "MultiEdit", "Write", "NotebookEdit"];
+const NO_PUSH: &str =
+    "agents started by xmcp never push; commit with agent_finish and leave pushing to the user";
+
+/// Why a tool call must not run, if it mustn't: an edit to a file another
+/// running agent holds (the editor is marked blocked), or a push by an agent
+/// xmcp started. Edits take the file's lock. Errors allow the call.
+pub(crate) fn guard(
+    store: &mut Store,
+    session: &str,
+    root: &Path,
+    cwd: &Path,
+    tool: &str,
+    input: &Value,
+    cfg: &crate::config::Config,
+) -> Option<String> {
+    if tool == "Bash" {
+        let command = input.get("command").and_then(Value::as_str)?;
+        let me = store.crew_get(session).ok()??;
+        return (me.spawned && crate::git::is_push(command)).then(|| NO_PUSH.to_string());
+    }
+    if !EDIT_TOOLS.contains(&tool) {
+        return None;
+    }
+    let file = input
+        .get("file_path")
+        .or_else(|| input.get("notebook_path"))
+        .and_then(Value::as_str)?;
+    let rel = crate::root::rel_path(root, cwd, file)?;
+    let key = root.to_string_lossy();
+    match store.lock_acquire(&key, session, &[rel], cfg.locks.stale_secs) {
+        Ok(_) => None,
+        Err(e @ crate::store::StoreError::Locked { .. }) => {
+            let reason = e.to_string();
+            if let Err(e) = store.crew_set_status(session, AgentStatus::Blocked, Some(&reason)) {
+                eprintln!("xmcp hook: {e}");
+            }
+            Some(reason)
+        }
+        Err(e) => {
+            eprintln!("xmcp hook: locking {file}: {e}");
+            None
+        }
     }
 }
 

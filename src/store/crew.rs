@@ -350,6 +350,27 @@ impl Store {
         Ok(gone.len())
     }
 
+    /// Mark an agent as started by xmcp, under `parent` (one level deeper) with `ticket`.
+    pub fn crew_mark_spawned(
+        &mut self,
+        session_id: &str,
+        parent: Option<&str>,
+        ticket: Option<&str>,
+    ) -> Result<()> {
+        let tx = self.write_tx()?;
+        let n = tx.execute(
+            "UPDATE crew SET spawned = 1, parent = ?2, ticket = ?3,
+             depth = COALESCE((SELECT depth + 1 FROM crew WHERE session_id = ?2), 0)
+             WHERE session_id = ?1",
+            params![session_id, parent, ticket],
+        )?;
+        if n == 0 {
+            return Err(StoreError::UnknownAgent(session_id.to_string()));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Set an agent's status; `reason` replaces (or, if `None`, clears) the old one.
     pub fn crew_set_status(
         &mut self,
@@ -515,6 +536,24 @@ mod tests {
         assert_eq!(ids.len(), 205);
         assert!(ids.contains(&"other111".to_string()));
         assert!(!ids.contains(&"s00000".to_string()));
+    }
+
+    #[test]
+    fn mark_spawned_sets_depth_from_parent() {
+        let (_d, mut s) = temp_store();
+        s.crew_ensure("parent11", "/r/p", None).unwrap();
+        s.crew_ensure("child111", "/r/p", None).unwrap();
+        s.crew_mark_spawned("child111", Some("parent11"), Some("PREF-9"))
+            .unwrap();
+        let c = s.crew_get("child111").unwrap().unwrap();
+        assert_eq!(
+            (c.spawned, c.depth, c.parent.as_deref(), c.ticket.as_deref()),
+            (true, 1, Some("parent11"), Some("PREF-9"))
+        );
+        assert!(matches!(
+            s.crew_mark_spawned("nope", None, None),
+            Err(StoreError::UnknownAgent(_))
+        ));
     }
 
     #[test]

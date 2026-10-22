@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use xmcp::store::{SessionKind, SessionState, Store};
+use xmcp::store::{AgentStatus, SessionKind, SessionState, Store};
 
 fn fixture(name: &str) -> String {
     std::fs::read_to_string(format!(
@@ -239,4 +239,56 @@ fn hook_honors_inject_budget_from_config() {
         .as_str()
         .unwrap();
     assert!(ctx.chars().count() <= 60, "{ctx}");
+}
+
+#[test]
+fn second_editor_is_denied_and_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let g = dir.path().join("global.db");
+    let as_session = |f: &str, sid: &str| {
+        fixture(f)
+            .replace("/r/proj", repo.to_str().unwrap())
+            .replace("\"s-1\"", &format!("\"{sid}\""))
+    };
+    hook(&g, &as_session("SessionStart", "aaaaaa11"), &[]);
+    hook(&g, &as_session("SessionStart", "bbbbbb11"), &[]);
+    assert_eq!(
+        hook(&g, &as_session("PreToolUse-Edit", "aaaaaa11"), &[]).1,
+        ""
+    ); // a takes the lock
+    let (code, out) = hook(&g, &as_session("PreToolUse-Edit", "bbbbbb11"), &[]);
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert_eq!(
+        v["hookSpecificOutput"]["permissionDecisionReason"],
+        "src/a.rs locked by @aaaaaa; message them or work elsewhere"
+    );
+    let b = Store::open_path(&g)
+        .unwrap()
+        .crew_get("bbbbbb11")
+        .unwrap()
+        .unwrap();
+    assert_eq!(b.status, AgentStatus::Blocked);
+}
+
+#[test]
+fn spawned_agents_cannot_push_but_you_can() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = dir.path().join("global.db");
+    let push = fixture("PreToolUse-Bash").replace("echo hi", "git push origin main");
+    hook(&g, &fixture("SessionStart"), &[]);
+    assert_eq!(hook(&g, &push, &[]).1, ""); // hand-started session: allowed
+    Store::open_path(&g)
+        .unwrap()
+        .crew_mark_spawned("s-1", None, None)
+        .unwrap();
+    let (_, out) = hook(&g, &push, &[]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        v["hookSpecificOutput"]["permissionDecisionReason"],
+        "agents started by xmcp never push; commit with agent_finish and leave pushing to the user"
+    );
 }

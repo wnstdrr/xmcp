@@ -54,6 +54,35 @@ pub fn project_key(env: Option<&Path>, cwd: &Path) -> String {
         .into_owned()
 }
 
+/// `file` (absolute, or relative to `cwd`) relative to the project `root`,
+/// with `/` separators; `None` outside the root. Files that don't exist yet
+/// resolve through their nearest existing directory.
+pub fn rel_path(root: &Path, cwd: &Path, file: &str) -> Option<String> {
+    use std::path::Component;
+    let joined = cwd.join(file);
+    let mut abs = PathBuf::new();
+    for c in joined.components() {
+        match c {
+            Component::ParentDir => {
+                abs.pop();
+            }
+            Component::CurDir => {}
+            c => abs.push(c),
+        }
+    }
+    let mut existing = abs.as_path();
+    let mut rest = vec![];
+    while !existing.exists() {
+        rest.push(existing.file_name()?.to_owned());
+        existing = existing.parent()?;
+    }
+    let mut full = std::fs::canonicalize(existing).ok()?;
+    full.extend(rest.iter().rev());
+    let rel = full.strip_prefix(canonical(root)).ok()?;
+    let parts: Vec<_> = rel.iter().map(|p| p.to_string_lossy()).collect();
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,6 +167,32 @@ mod tests {
             canonical(Path::new("/no/such/dir")),
             Path::new("/no/such/dir")
         );
+    }
+
+    #[test]
+    fn edit_paths_normalize_and_outside_is_unlocked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/a.rs"), "").unwrap();
+        let abs = repo.join("src/a.rs");
+        assert_eq!(
+            rel_path(&repo, &repo, abs.to_str().unwrap()).as_deref(),
+            Some("src/a.rs")
+        );
+        assert_eq!(
+            rel_path(&repo, &repo.join("src"), "a.rs").as_deref(),
+            Some("src/a.rs")
+        );
+        assert_eq!(
+            rel_path(&repo, &repo, "src/new/dir/b.rs").as_deref(),
+            Some("src/new/dir/b.rs")
+        ); // not created yet
+        assert_eq!(
+            rel_path(&repo, &repo, tmp.path().join("other.rs").to_str().unwrap()),
+            None
+        );
+        assert_eq!(rel_path(&repo, &repo, "../escape.rs"), None);
     }
 
     #[test]
