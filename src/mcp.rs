@@ -69,6 +69,14 @@ pub struct LockReleaseArgs {
 pub struct NoArgs {}
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct SpawnArgs {
+    /// What the new agent should do
+    pub task: String,
+    /// Ticket key for its commits, e.g. PREF-322 (default: yours)
+    pub ticket: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct SkillListArgs {
     /// Keywords; every word must match (default: all skills)
     pub query: Option<String>,
@@ -642,6 +650,31 @@ impl XmcpServer {
             let out = crate::skills::export(&s, &dest)?;
             Ok(serde_json::json!({ "exported_to": out }))
         });
+        to_result(r)
+    }
+
+    #[tool(
+        description = "Start another agent on a task in this project. It reports back to you with a message when it finishes (agent_finish). Limited by agents.max_running and agents.max_depth.",
+        input_schema = schema::<SpawnArgs>()
+    )]
+    async fn agent_spawn(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        use crate::daemon::{client, proto::Request};
+        let r = async {
+            let a = parse::<SpawnArgs>(args)?;
+            let me = self.me()?;
+            let daemon = |e: anyhow::Error| StoreError::Invalid(format!("{e:#}"));
+            client::ensure_running().await.map_err(daemon)?;
+            let v = client::call(&Request::Spawn {
+                project: me.project.clone(),
+                task: a.task,
+                parent: Some(me.session_id.clone()),
+                ticket: a.ticket.or(me.ticket),
+            })
+            .await
+            .map_err(daemon)?;
+            Ok(serde_json::json!({ "handle": v["handle"] }))
+        }
+        .await;
         to_result(r)
     }
 

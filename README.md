@@ -232,6 +232,37 @@ xmcp say standup in 5                        # every agent in this project
 xmcp say -p ~/code/app freeze deploys        # every agent in another project
 ```
 
+## Agents xmcp starts
+
+`agent_spawn` (from an agent) and `xmcp agents -s` (from you) start a Claude Code
+agent owned by the xmcp daemon (`xmcp -d`, started on demand). Each runs as
+
+```
+claude -p --input-format stream-json --output-format stream-json --verbose \
+  --mcp-config <xmcp serve -p PROJECT> --permission-prompt-tool mcp__xmcp__approve \
+  --append-system-prompt <task, parent, ticket, rules>
+```
+
+in the project directory, in your default permission mode, with a short preamble:
+its task, who started it, to lock files, never push, and to finish with
+`agent_finish`. Its conversation is recorded in `~/.xmcp/global.db`
+(`agent_events`); its stderr goes to `~/.xmcp/agents/<pid>.log`.
+
+- At most `agents.max_running` (8) run at once, and agents can start agents
+  only `agents.max_depth` (2) levels deep. Agents you start are depth 1.
+- Between turns an agent stays alive (`idle`). A direct message to it
+  (`msg_send`, `xmcp say @handle …`) starts its next turn. Idle for
+  `agents.idle_close_secs` (30 min), or `done` after `agent_finish`, it is closed.
+- The daemon exits after `daemon.idle_exit_secs` with no agents and no requests.
+  Stopping it stops its agents.
+
+```sh
+xmcp agents -s "add a /health endpoint" -t PREF-322   # start one (in this project)
+xmcp agents -l                                         # see it
+xmcp say @4f2b9c also log the uptime                   # talk to it
+xmcp agents -k @4f2b9c                                 # stop it
+```
+
 ## Skills
 
 Skills are shared across projects: one directory each under `~/.xmcp/skills`
@@ -300,6 +331,7 @@ xmcp skills -e greet        # copy it into this project's .claude/skills (-p for
 | `skill_get` | `name` | instructions and the command that runs its script (Claude runs it with Bash) |
 | `skill_write` | `name`, `description`, `instructions`, `script?`, `interpreter?`, `args?` | a draft that waits for your approval, and the command to approve it |
 | `skill_export` | `name` | copies a skill into the project's `.claude/skills` (only when you ask); never overwrites a skill xmcp didn't export |
+| `agent_spawn` | `task`, `ticket?` | `{"handle"}` of a new agent xmcp starts in this project; it reports back to you when it finishes |
 
 ### Agents
 

@@ -95,34 +95,57 @@ fn daemon_answers_ping_and_exits_when_idle() {
 #[test]
 fn second_daemon_exits() {
     let d = tempfile::tempdir().unwrap();
-    let mut first = start_daemon(&d);
+    let first = start_daemon(&d);
     let out = xmcp(&d).arg("--daemon").output().unwrap();
     assert!(out.status.success());
     assert!(
         String::from_utf8_lossy(&out.stdout).starts_with("daemon already running (pid "),
         "{out:?}"
     );
-    first.kill().unwrap();
-    first.wait().unwrap();
+    drop(first);
 }
 
-fn start_daemon_env(d: &TempDir, extra: &str, env: &[(&str, &str)]) -> Child {
+/// A test daemon, killed when the test ends even if it panics (a leaked one
+/// would keep its fake agents alive for `idle_close_secs`).
+struct Daemon(Child);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl std::ops::Deref for Daemon {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Daemon {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+fn start_daemon_env(d: &TempDir, extra: &str, env: &[(&str, &str)]) -> Daemon {
     write_config(d.path(), extra);
     let mut c = xmcp(d);
     c.arg("-d");
     for (k, v) in env {
         c.env(k, v);
     }
-    let child = c.spawn().unwrap();
+    let child = Daemon(c.spawn().unwrap());
     wait_for(|| d.path().join("daemon.sock").exists());
     child
 }
 
-fn start_daemon_with(d: &TempDir, extra: &str) -> Child {
+fn start_daemon_with(d: &TempDir, extra: &str) -> Daemon {
     start_daemon_env(d, extra, &[])
 }
 
-fn start_daemon(d: &TempDir) -> Child {
+fn start_daemon(d: &TempDir) -> Daemon {
     start_daemon_with(d, "")
 }
 
@@ -207,7 +230,7 @@ fn daemon_term(child: &mut Child) {
 #[test]
 fn spawn_send_and_status() {
     let d = tempfile::tempdir().unwrap();
-    let mut daemon = start_daemon(&d);
+    let _daemon = start_daemon(&d);
     let r = req(
         &d,
         json!({"op":"spawn","project":proj(&d),"task":"hello","parent":null,"ticket":"PREF-1"}),
@@ -222,14 +245,12 @@ fn spawn_send_and_status() {
         "{m:?}"
     );
     assert_eq!(events(&d)[0], ("you".into(), "hello".into()));
-    daemon.kill().unwrap();
-    daemon.wait().unwrap();
 }
 
 #[test]
 fn cap_holds_under_concurrent_spawns() {
     let d = tempfile::tempdir().unwrap();
-    let mut daemon = start_daemon_with(&d, "max_running = 2");
+    let _daemon = start_daemon_with(&d, "max_running = 2");
     let project = proj(&d);
     let replies: Vec<Value> = (0..4)
         .map(|i| {
@@ -256,14 +277,12 @@ fn cap_holds_under_concurrent_spawns() {
             .unwrap_or("")
             .starts_with("agent cap reached: 2 running")
     }));
-    daemon.kill().unwrap();
-    daemon.wait().unwrap();
 }
 
 #[test]
 fn spawn_fails_cleanly_when_claude_dies() {
     let d = tempfile::tempdir().unwrap();
-    let mut daemon = start_daemon_env(&d, "", &[("FAKE_MODE", "die")]);
+    let _daemon = start_daemon_env(&d, "", &[("FAKE_MODE", "die")]);
     let r = req(
         &d,
         json!({"op":"spawn","project":proj(&d),"task":"x","parent":null,"ticket":null}),
@@ -281,8 +300,6 @@ fn spawn_fails_cleanly_when_claude_dies() {
             .iter()
             .all(|m| m.status != AgentStatus::Starting)
     );
-    daemon.kill().unwrap();
-    daemon.wait().unwrap();
 }
 
 #[test]
@@ -304,7 +321,7 @@ fn done_and_idle_agents_are_closed_and_shutdown_ends_children() {
 #[test]
 fn direct_message_wakes_an_idle_agent() {
     let d = tempfile::tempdir().unwrap();
-    let mut daemon = start_daemon(&d);
+    let _daemon = start_daemon(&d);
     let h = spawn_handle(&d, "first");
     wait_for(|| status(&d, &h) == "idle");
     let project = crew(&d, &h).project;
@@ -318,6 +335,35 @@ fn direct_message_wakes_an_idle_agent() {
             .any(|e| e.0 == "assistant" && e.1.contains("please rebase"))
     });
     assert!(!events(&d).iter().any(|e| e.1.contains("fyi broadcast"))); // broadcasts don't wake
-    daemon.kill().unwrap();
-    daemon.wait().unwrap();
+}
+
+#[test]
+fn cli_spawn_starts_the_daemon_and_kill_stops_the_agent() {
+    let d = tempfile::tempdir().unwrap(); // no daemon running yet
+    let p = d.path().join("proj");
+    std::fs::create_dir_all(p.join(".git")).unwrap();
+    let out = xmcp(&d)
+        .args([
+            "agents",
+            "-s",
+            "say hi",
+            "-t",
+            "PREF-7",
+            "-p",
+            p.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let s = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(s.starts_with("started @"), "{s} {out:?}");
+    let h = s.trim().trim_start_matches("started @").to_string();
+    wait_for(|| status(&d, &h) == "idle");
+    assert_eq!(crew(&d, &h).ticket.as_deref(), Some("PREF-7"));
+    let out = xmcp(&d).args(["agents", "-k", &h]).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!("killed @{h}")
+    );
+    wait_for(|| status(&d, &h) == "ended");
+    assert_eq!(req(&d, json!({"op":"ping"}))["ok"], true); // daemon still up for others
 }

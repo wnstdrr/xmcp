@@ -65,6 +65,15 @@ enum Cmd {
         /// Every project, ended agents included
         #[arg(short, long)]
         all: bool,
+        /// Start an agent on this task in the project (you are its parent)
+        #[arg(short, long, value_name = "TASK", conflicts_with_all = ["kill", "all"])]
+        spawn: Option<String>,
+        /// Ticket key for the new agent's commits, e.g. PREF-322
+        #[arg(short, long, requires = "spawn")]
+        ticket: Option<String>,
+        /// Stop an agent xmcp started
+        #[arg(short, long, value_name = "HANDLE")]
+        kill: Option<String>,
     },
     /// Record a Claude Code hook event (reads hook JSON on stdin; prints nothing)
     Hook,
@@ -106,6 +115,36 @@ fn hooks(action: HooksAction) -> anyhow::Result<()> {
             "already up to date"
         }
     );
+    Ok(())
+}
+
+async fn spawn_agent(
+    project: Option<PathBuf>,
+    task: String,
+    ticket: Option<String>,
+) -> anyhow::Result<()> {
+    use xmcp::daemon::{client, proto::Request};
+    let root = xmcp::root::canonical(&project_root(project)?);
+    client::ensure_running().await?;
+    let v = client::call(&Request::Spawn {
+        project: root.to_string_lossy().into_owned(),
+        task,
+        parent: None,
+        ticket,
+    })
+    .await?;
+    println!("started @{}", v["handle"].as_str().unwrap_or("?"));
+    Ok(())
+}
+
+async fn kill_agent(handle: String) -> anyhow::Result<()> {
+    use xmcp::daemon::{client, proto::Request};
+    let handle = handle.trim_start_matches('@').to_string();
+    client::call(&Request::Kill {
+        handle: handle.clone(),
+    })
+    .await?;
+    println!("killed @{handle}");
     Ok(())
 }
 
@@ -307,7 +346,14 @@ async fn main() -> anyhow::Result<()> {
             list: _,
             project,
             all,
-        } => agents(project, all),
+            spawn,
+            ticket,
+            kill,
+        } => match (spawn, kill) {
+            (Some(task), _) => spawn_agent(project, task, ticket).await,
+            (_, Some(handle)) => kill_agent(handle).await,
+            _ => agents(project, all),
+        },
         Cmd::View => {
             println!("The graphical viewer is a separate binary:");
             println!("  cargo install --path view   # from the xmcp repo");

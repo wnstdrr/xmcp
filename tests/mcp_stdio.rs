@@ -30,7 +30,18 @@ async fn connect_env(
     if !cfg.exists() {
         let skills = global.parent().unwrap().join("skills");
         std::fs::create_dir_all(global.parent().unwrap()).unwrap();
-        std::fs::write(&cfg, format!("[skills]\ndir = \"{}\"\n", skills.display())).unwrap();
+        let fake = format!(
+            "{}/tests/fixtures/fake_claude.py",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        std::fs::write(
+            &cfg,
+            format!(
+                "[skills]\ndir = \"{}\"\n[agents]\nclaude_bin = \"{fake}\"\nidle_close_secs = 2\n[daemon]\nidle_exit_secs = 2\n",
+                skills.display()
+            ),
+        )
+        .unwrap();
     }
     let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_xmcp")).configure(|c| {
         c.arg("serve")
@@ -38,6 +49,8 @@ async fn connect_env(
             .arg(root)
             .env("XMCP_GLOBAL_DB", global)
             .env("XMCP_CONFIG", global.with_extension("toml"))
+            .env("XMCP_DAEMON_SOCK", global.with_file_name("daemon.sock"))
+            .env("XMCP_AGENT_LOGS", global.with_file_name("agent-logs"))
             .env_remove("XMCP_PROJECT")
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env_remove("CLAUDE_PID")
@@ -121,6 +134,7 @@ async fn tools_roundtrip_and_log_events() {
         "skill_get",
         "skill_write",
         "skill_export",
+        "agent_spawn",
     ] {
         assert!(names.contains(&n.to_string()), "missing {n}");
     }
@@ -1014,5 +1028,59 @@ async fn skills_roundtrip_with_approval() {
         .await
         .is_error,
         Some(true)
+    );
+}
+
+#[tokio::test]
+async fn agent_spawn_counts_depth_from_the_caller() {
+    let (_d, proj, g) = proj_dir();
+    let key = std::fs::canonicalize(&proj)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    {
+        let mut s = Store::open_path(&g).unwrap();
+        s.crew_ensure("p0000000", &key, None).unwrap();
+        s.crew_ensure("p1111111", &key, None).unwrap();
+        s.crew_mark_spawned("p1111111", Some("p0000000"), None)
+            .unwrap();
+        s.crew_ensure("caller11", &key, None).unwrap();
+        s.crew_mark_spawned("caller11", Some("p1111111"), None)
+            .unwrap();
+    }
+    let deep = connect_env(
+        &proj,
+        &g,
+        "deep",
+        &[("CLAUDE_CODE_SESSION_ID", Some("caller11"))],
+    )
+    .await;
+    let r = call(&deep, "agent_spawn", json!({"task": "x"})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert_eq!(text(&r), "spawn depth 3 is over agents.max_depth (2)");
+    let top = connect_env(
+        &proj,
+        &g,
+        "top",
+        &[("CLAUDE_CODE_SESSION_ID", Some("top11111"))],
+    )
+    .await;
+    let ok = json_of(
+        &call(
+            &top,
+            "agent_spawn",
+            json!({"task": "hello", "ticket": "PREF-2"}),
+        )
+        .await,
+    );
+    let h = ok["handle"].as_str().unwrap();
+    let m = Store::open_path(&g)
+        .unwrap()
+        .crew_by_handle(h)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (m.parent.as_deref(), m.depth, m.ticket.as_deref()),
+        (Some("top11111"), 1, Some("PREF-2"))
     );
 }
