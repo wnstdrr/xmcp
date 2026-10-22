@@ -265,7 +265,7 @@ git commit -m "feat(skills): drafts that wait for approval"
 ### Task 3: Starter skills and export
 
 **Files:**
-- Create: `skills/run-tests/SKILL.md`, `skills/run-tests/run.sh`, `skills/repo-overview/SKILL.md`, `skills/repo-overview/run.sh`, `skills/write-a-skill/SKILL.md`
+- Create: `skills/postgresql/SKILL.md`, `skills/java-lts/SKILL.md`, `skills/java-lts/run.sh`, `skills/shell-scripting/SKILL.md`, `skills/shell-scripting/run.sh`, `skills/code-review/SKILL.md`, `skills/code-review/run.sh`, `skills/write-a-skill/SKILL.md`
 - Modify: `src/skills.rs`
 
 **Interfaces:**
@@ -279,14 +279,24 @@ git commit -m "feat(skills): drafts that wait for approval"
     - If the skill has a `run` line, appends `\n\nRun it with: \`<interpreter> .claude/skills/<name>/<file>\` <args>\n`.
     - Copies the script file.
     - Returns the directory.
-- **Starter content** (written in this task; keep the scripts short and their output terse):
-  - **`run-tests`** (`bash`):
-    - Detect `Cargo.toml` → `cargo test -q`, `package.json` → `npm test --silent`, `pyproject.toml`/`pytest.ini` → `pytest -q`, `go.mod` → `go test ./...`.
-    - Pass `$1` as a name filter.
-    - Print only the summary and failures (last 40 lines on failure, one summary line on success).
-    - Exit with the test status.
-  - **`repo-overview`** (`bash`): the current branch, `git status --short | head -20`, the last 5 commits (`git log --oneline -5`), the top-level entries (`ls -1 | head -40`), and the languages by file count (`git ls-files | sed 's/.*\.//' | sort | uniq -c | sort -rn | head -8`).
-  - **`write-a-skill`** (instructions only): when to write a skill (a repeatable task with no fitting skill in `skill_list`); keep scripts small and output terse; use `skill_write`; then tell the user the approval command `xmcp skills -a <name>` and that it can't be used until approved.
+- **Starter content** (written in this task). These are specialist skills: concise expert instructions (aim for at most ~60 lines each, since they cost tokens when loaded), plus a small script where one helps. Script output stays terse.
+  - **`postgresql`** (instructions only):
+    - Schema and types (`timestamptz`, `numeric` for money, `jsonb` with GIN).
+    - Indexes (btree, partial, covering, GIN), and reading `EXPLAIN (ANALYZE, BUFFERS)`.
+    - Safe migrations: `CREATE INDEX CONCURRENTLY`; add a nullable column, then backfill in batches, then add the constraint `NOT VALID` → `VALIDATE`; `SET lock_timeout`.
+    - Transactions and isolation, `SELECT … FOR UPDATE SKIP LOCKED` queues, pooling, avoiding N+1 and `SELECT *`, parameterized queries only.
+  - **`java-lts`** (`bash`; instructions plus script):
+    - **Instructions:** target the project's LTS release (Java 21 or 25). Check the version before using a feature: records and sealed types (17+), pattern matching for `switch` and record patterns (21+), virtual threads (21+), and newer finalized features only on 25. Also: Maven/Gradle commands, JUnit 5, `Optional` only as a return type, immutability, try-with-resources.
+    - **`run.sh`** prints `java -version` (first line), the build tool (Maven/Gradle wrapper or not), and the configured release (`maven.compiler.release` / `<release>` in `pom.xml`, `toolchain`/`languageVersion` or `sourceCompatibility` in Gradle files), in at most 5 lines.
+  - **`shell-scripting`** (`bash`; instructions plus script):
+    - **Bash:** `set -euo pipefail`, quote every expansion, `[[ ]]`, `"$@"`, `mktemp` with `trap` cleanup, `shellcheck`-clean.
+    - **Python scripts:** stdlib first, `argparse`, `pathlib`, `subprocess.run([...], check=True)` with no `shell=True`, `if __name__ == "__main__":`, an exit code on failure.
+    - Pick bash for gluing commands and Python once logic, parsing or JSON is involved.
+    - **`run.sh <file>…`** checks each file: `.sh`/`.bash` with `bash -n`, plus `shellcheck -f gcc` if it's installed; `.py` with `python3 -m py_compile`, plus `ruff check --quiet` if it's installed. It prints only problems, then a final `ok: N files` line, and exits non-zero on any problem.
+  - **`code-review`** (`bash`; instructions plus script):
+    - **Instructions:** review the change for correctness first (logic, edge cases, error handling, concurrency), then security (injection, secrets, authz), tests, and simplicity. Read only the diffs that matter. Report findings as `file:line — problem — fix`, grouped Critical / Important / Minor, and say plainly when there are none.
+    - **`run.sh [base]`** (default: the merge-base with `origin/HEAD`, else `main`, else `master`, else `HEAD~1`) prints the base, then `git diff --stat <base>...HEAD`, then `git status --short` for uncommitted changes. It never prints whole diffs, to save tokens.
+  - **`write-a-skill`** (instructions only): when to write a skill (a repeatable task with no fitting skill in `skill_list`); keep instructions short, scripts small and output terse; use `skill_write`; then tell the user the approval command `xmcp skills -a <name>` and that the skill can't be used until it's approved.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -295,16 +305,17 @@ git commit -m "feat(skills): drafts that wait for approval"
 fn starter_skills_install_once() {
     let d = tempfile::tempdir().unwrap();
     let first = ensure_starters(d.path()).unwrap();
-    assert_eq!(first, ["repo-overview", "run-tests", "write-a-skill"]);
+    assert_eq!(first, ["code-review", "java-lts", "postgresql", "shell-scripting", "write-a-skill"]);
     let (skills, broken) = load(d.path());
     assert!(broken.is_empty(), "{broken:?}");
-    assert_eq!(skills.len(), 3);
+    assert_eq!(skills.len(), 5);
     // your edit survives; your delete sticks
-    std::fs::write(d.path().join("run-tests/SKILL.md"), SAMPLE).unwrap();
-    std::fs::remove_dir_all(d.path().join("repo-overview")).unwrap();
+    let edited = SAMPLE.replace("run-tests", "code-review");
+    std::fs::write(d.path().join("code-review/SKILL.md"), &edited).unwrap();
+    std::fs::remove_dir_all(d.path().join("postgresql")).unwrap();
     assert!(ensure_starters(d.path()).unwrap().is_empty());
-    assert_eq!(std::fs::read_to_string(d.path().join("run-tests/SKILL.md")).unwrap(), SAMPLE);
-    assert!(!d.path().join("repo-overview").exists());
+    assert_eq!(std::fs::read_to_string(d.path().join("code-review/SKILL.md")).unwrap(), edited);
+    assert!(!d.path().join("postgresql").exists());
 }
 
 #[test]
@@ -312,10 +323,22 @@ fn starter_scripts_run() {
     let d = tempfile::tempdir().unwrap();
     ensure_starters(d.path()).unwrap();
     let (skills, _) = load(d.path());
-    let ov = skills.iter().find(|s| s.name == "repo-overview").unwrap();
-    let cmd = run_command(ov, &["bash".into()]).unwrap().unwrap();
-    let out = std::process::Command::new("sh").arg("-c").arg(&cmd).current_dir(env!("CARGO_MANIFEST_DIR")).output().unwrap();
-    assert!(out.status.success() && !out.stdout.is_empty());
+    let run = |name: &str, extra: &str| {
+        let s = skills.iter().find(|s| s.name == name).unwrap();
+        let cmd = format!("{} {extra}", run_command(s, &["bash".into()]).unwrap().unwrap());
+        std::process::Command::new("sh").arg("-c").arg(&cmd).current_dir(env!("CARGO_MANIFEST_DIR")).output().unwrap()
+    };
+    let out = run("code-review", "HEAD~1");
+    assert!(out.status.success() && !out.stdout.is_empty(), "{out:?}");
+    // shell-scripting flags a broken script and passes a good one
+    let bad = d.path().join("bad.sh");
+    std::fs::write(&bad, "if then\n").unwrap();
+    assert!(!run("shell-scripting", bad.to_str().unwrap()).status.success());
+    let good = d.path().join("good.py");
+    std::fs::write(&good, "print('ok')\n").unwrap();
+    let out = run("shell-scripting", good.to_str().unwrap());
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("ok: 1 files"), "{out:?}");
+    assert!(run("java-lts", "").status.success()); // reports even without a JDK
 }
 
 #[test]
@@ -390,9 +413,9 @@ git commit -m "feat(skills): starter skills installed once; export to .claude/sk
 async fn skills_roundtrip_with_approval() {
     let (dir, proj, g) = proj_dir();
     let a = connect_env(&proj, &g, "a", &[("CLAUDE_CODE_SESSION_ID", Some("aaaaaa11"))]).await;
-    let l = json_of(&call(&a, "skill_list", json!({"query": "tests"})).await);
-    assert_eq!(l[0]["name"], "run-tests"); // starters installed lazily
-    let s = json_of(&call(&a, "skill_get", json!({"name": "run-tests"})).await);
+    let l = json_of(&call(&a, "skill_list", json!({"query": "review"})).await);
+    assert_eq!(l[0]["name"], "code-review"); // starters installed lazily
+    let s = json_of(&call(&a, "skill_get", json!({"name": "code-review"})).await);
     assert!(s["run"].as_str().unwrap().starts_with("bash '"), "{s}");
     let w = json_of(&call(&a, "skill_write", json!({"name": "greet", "description": "say hi", "instructions": "run it", "script": "echo hi"})).await);
     assert_eq!((w["status"].as_str(), w["approve"].as_str()), (Some("draft"), Some("xmcp skills -a greet")));
@@ -464,7 +487,7 @@ fn skills_cli_lists_reviews_and_approves() {
         instructions: "go".into(), script: Some("echo hi".into()), interpreter: None, args: None }, Some("@abcdef"), &["bash".into()]).unwrap();
     let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_xmcp")).arg("skills").args(args).env("XMCP_CONFIG", &cfg).output().unwrap();
     let l = String::from_utf8(run(&[]).stdout).unwrap();
-    assert!(l.contains("run-tests") && l.contains("drafts:") && l.contains("greet") && l.contains("by @abcdef"), "{l}");
+    assert!(l.contains("postgresql") && l.contains("drafts:") && l.contains("greet") && l.contains("by @abcdef"), "{l}");
     let s = String::from_utf8(run(&["-s", "greet"]).stdout).unwrap();
     assert!(s.contains("name: greet") && s.contains("--- run.sh ---\necho hi"), "{s}");
     assert_eq!(String::from_utf8(run(&["-a", "greet"]).stdout).unwrap().trim(), "approved greet");
@@ -509,5 +532,5 @@ git commit -m "feat(cli): xmcp skills lists, reviews, approves, rejects and expo
 ## Done when
 
 - `cargo test --workspace` passes.
-- After `cargo install --path .`, a Claude session can `skill_list` and `skill_get run-tests` and run the returned command with Bash.
+- After `cargo install --path .`, a Claude session can `skill_list` and `skill_get code-review` and run the returned command with Bash.
 - A `skill_write` draft shows up in `xmcp skills`, can be reviewed with `-s` and approved with `-a`, and is then usable.
