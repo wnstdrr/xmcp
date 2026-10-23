@@ -1,110 +1,66 @@
 # xmcp
 
-Shared memory, messaging, file locks, skills and agent orchestration for Claude
-Code sessions, served over MCP, plus a terminal dashboard (`xmcp tui`).
+xmcp is an MCP server for coordinating Claude Code sessions. It provides shared
+memory, messaging, file locks, skills and agent orchestration.
 
-Every agent session launches its own `xmcp serve` over stdio. All sessions in the
-same project share one SQLite file (`<project>/.xmcp/xmcp.db`), so a decision
-one agent records is searchable by the others. Claude Code hooks (`xmcp hook`)
-report what each session is doing to `~/.xmcp/global.db`, which `xmcp tui`
-shows live.
-
-## Quick start
+## Getting started
 
 ```sh
-# 1. Install (once).
-cd /path/to/xmcp
-cargo install --path .        # xmcp: MCP server, hooks, daemon, dashboard
-
-# 2. Put ~/.cargo/bin on your PATH (Homebrew's Rust doesn't).
-echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
-
-# 3. Register the hooks so every Claude Code session reports what it's doing (once).
-xmcp hooks install
-
-# 4. Give every session the xmcp tools (memory, messages, locks, skills, agents).
-claude mcp add --scope user xmcp -- ~/.cargo/bin/xmcp serve
-
-# 5. Open the dashboard, then use Claude in any repo.
-xmcp tui
+cargo install --path .                                        # installs xmcp to ~/.cargo/bin
+xmcp hooks install                                            # registers hooks in ~/.claude/settings.json
+claude mcp add --scope user xmcp -- ~/.cargo/bin/xmcp serve   # registers the MCP server for every session
+xmcp tui                                                      # opens the dashboard
 ```
 
-Sessions that are already running show up on their next prompt; new sessions
-show up when they start. To check that the hooks are firing:
+## Features
 
-```sh
-sqlite3 -column ~/.xmcp/global.db \
-  "select substr(id,1,8) id, project, state, task, action from sessions order by last_seen desc limit 10"
-```
+- **Memory**: `memory_write` stores decisions, specs, notes and handoffs in the
+  project DB; `memory_search` searches them. Entries are visible to every agent
+  in the project.
+- **Messaging**: `msg_send` sends to one `@handle` or the whole project. The
+  `UserPromptSubmit` hook injects unread messages into the recipient's context.
+  Users send with `xmcp say` or the dashboard.
+- **File locks**: the `PreToolUse` hook locks each file edited with
+  `Edit`/`Write`/`MultiEdit`/`NotebookEdit`. Edits to a file held by another
+  running agent are blocked. Bash edits are not covered; use `lock_acquire`.
+- **Skills**: a `SKILL.md` plus optional script per directory under
+  `~/.xmcp/skills`, shared across projects. xmcp returns the script command and
+  never runs it. Agent-drafted skills (`skill_write`) require approval.
+- **Spawned agents**: `agent_spawn` / `xmcp agents -s` start a headless
+  `claude -p` owned by the xmcp daemon. Permission prompts route to
+  `xmcp approvals` or the dashboard; pushing is blocked; `agent_finish` commits
+  the agent's locked files and reports to its parent.
+- **Dashboard**: `xmcp tui` shows agent status, the message feed and pending
+  approvals. `xmcp tui -H` prints the same as plain lines and reads commands
+  from stdin.
 
-If no rows appear, check that `~/.claude/settings.json` has `xmcp' hook || true`
-entries and start a new Claude session. `xmcp hooks uninstall` removes only
-xmcp's entries. See [Hooks](#hooks) for details.
+## Setup options
 
-## Install
+Run `claude mcp add --scope project xmcp -- xmcp serve`
+> Do not register both user and project scope; each session would start two servers.
 
-```sh
-cargo install --path .
-```
-
-This installs `xmcp` to `~/.cargo/bin`. For the graphical viewer, also run
-Make sure that directory is on your `PATH`;
-Homebrew's Rust doesn't add it. If you can't, use the absolute path
-(`~/.cargo/bin/xmcp`, expanded) as the MCP `command`.
-
-## Configure your agents
-
-### Claude Code (user scope: every session, recommended)
-
-```sh
-claude mcp add --scope user xmcp -- ~/.cargo/bin/xmcp serve
-```
-
-Every Claude Code session on this machine then gets xmcp. Memory still goes to
-the session's own project (see root resolution below).
-
-### Claude Code (project scope)
-
-Commit a `.mcp.json` at the repo root:
+or
+**Project scope**: create an `.mcp.json`:
 
 ```json
 {
   "mcpServers": {
-    "xmcp": { "command": "xmcp", "args": ["serve"] }
+    "xmcp": {
+      "command": "xmcp",
+      "args": [
+        "serve"
+      ]
+    }
   }
 }
 ```
 
-or run `claude mcp add --scope project xmcp -- xmcp serve`.
+**Pinned project**: `claude mcp add xmcp -- xmcp serve -p /abs/path/to/repo`
 
-### Claude Code (user scope, pinned project)
+**System install**: `sudo cargo install --path . --root /usr/local`
 
-Don't register both a user-scope and a project-scope `xmcp`: every session
-would start two servers.
-
-```sh
-claude mcp add xmcp -- xmcp serve -p /abs/path/to/repo
-```
-
-### Install Locally
-
-```bash
-sudo cargo install --path . --root /usr/local   # installs /usr/local/bin/xmcp
-```
-
-### Codex
-
-`~/.codex/config.toml`:
-
-```toml
-[mcp_servers.xmcp]
-command = "xmcp"
-args = ["serve", "--project", "/abs/path/to/repo"]
-```
-
-### Any other stdio MCP client
-
-Command: absolute path to `xmcp`. Args: `["serve", "--project", "/abs/path/to/repo"]`.
+**Other stdio MCP clients**: command is the absolute path to `xmcp`, args
+`["serve", "--project", "/abs/path/to/repo"]`.
 
 ## Dashboard: `xmcp tui`
 
@@ -123,7 +79,7 @@ j/k select · Tab needs you · i chat · n new agent · x stop · a/d decide · 
 
 - **Agents** are a stack of cards: the selected one shows its last 8 lines (`>`
   you, `-` a tool call, `<` the agent); the rest are one line each, colored by
-  status. Agents that ended more than 5 minutes ago drop out.
+  status. Agents that ended more than 5 minutes are removed.
 - **Needs you** lists permission prompts of agents xmcp started and skill drafts;
   `Tab` there, then `a`/`d` to allow/deny (with an optional reason) or
   approve/reject.
@@ -286,15 +242,6 @@ xmcp skills -r greet        # reject (delete) the draft
 xmcp skills -e greet        # copy it into this project's .claude/skills (-p for another project)
 ```
 
-## Project root resolution
-
-`serve` picks the project root as follows. The first match wins:
-
-1. `-p/--project DIR`
-2. the `XMCP_PROJECT` env var
-3. the nearest ancestor of the cwd containing `.xmcp/` or `.git`
-4. the cwd
-
 ## Tools
 
 | Tool | Args | Returns |
@@ -366,3 +313,5 @@ numbers vary by ±10-50% when the machine is busy, so repeat surprising ones.
 
 - Add `.xmcp/` to `.gitignore`. The DB is local state.
 - Logs go to stderr. Set `RUST_LOG=xmcp=debug` for more.
+- Verify hooks are recording:
+  `sqlite3 -column ~/.xmcp/global.db "select substr(id,1,8) id, project, state, task from sessions order by last_seen desc limit 10"`
