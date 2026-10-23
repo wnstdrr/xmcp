@@ -181,3 +181,24 @@ fn approvals_cli_lists_and_decides() {
         "no pending approvals"
     );
 }
+
+#[test]
+fn view_subcommand_is_gone_and_help_mentions_no_viewer() {
+    let out = Command::new(env!("CARGO_BIN_EXE_xmcp"))
+        .arg("view")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let help = String::from_utf8(
+        Command::new(env!("CARGO_BIN_EXE_xmcp"))
+            .arg("--help")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(
+        !help.contains("xmcp-view") && !help.to_lowercase().contains("viewer"),
+        "{help}"
+    );
+}
