@@ -37,6 +37,16 @@ pub enum Need {
     Draft(Skill),
 }
 
+impl Need {
+    /// What identifies it across snapshots.
+    pub fn key(&self) -> String {
+        match self {
+            Need::Approval(a) => format!("approval {}", a.id),
+            Need::Draft(s) => format!("draft {}", s.name),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Snapshot {
     pub cards: Vec<Card>,
@@ -60,9 +70,16 @@ fn group(s: AgentStatus) -> u8 {
 
 /// Recent conversation of one agent: hook observations merged with its
 /// stream (for agents xmcp started), oldest first, at most `limit`.
-fn lines(g: &Store, session: &str, limit: u32) -> Vec<Line> {
+fn lines(g: &Store, m: &CrewMember, limit: u32) -> Vec<Line> {
+    let session = m.session_id.as_str();
     let mut out: Vec<Line> = vec![];
-    for e in g.session_events_for(session, limit).unwrap_or_default() {
+    // An agent xmcp started has its whole stream; its hooks would repeat it.
+    let hooks = if m.spawned {
+        vec![]
+    } else {
+        g.session_events_for(session, limit).unwrap_or_default()
+    };
+    for e in hooks {
         let who = match e.kind {
             Some(SessionKind::Prompt) => Who::You,
             Some(SessionKind::Tool) => Who::Tool,
@@ -93,34 +110,31 @@ fn lines(g: &Store, session: &str, limit: u32) -> Vec<Line> {
     out
 }
 
-/// Everything the dashboard shows, now. A missing or unreadable DB is an
-/// empty, waiting snapshot (the DB is never created here).
+/// Everything the dashboard shows, now. A missing DB is an empty, waiting
+/// snapshot (it is never created here); a DB that can't be read right now is
+/// `None`, so the caller keeps what it last showed.
 pub fn snapshot(
     db: Option<&Path>,
     skills_dir: &Path,
     project: Option<&str>,
     card_lines: u32,
-) -> Snapshot {
+) -> Option<Snapshot> {
     let waiting = Snapshot {
         waiting: true,
         ..Default::default()
     };
     let Some(db) = db.filter(|p| p.exists()) else {
-        return waiting;
+        return Some(waiting);
     };
-    let Ok(g) = Store::open_path(db) else {
-        return waiting;
-    };
-    let Ok(cutoff) = g.ts_ago(ENDED_SHOWN_SECS) else {
-        return waiting;
-    };
+    let g = Store::open_readonly(db).ok()?;
+    let cutoff = g.ts_ago(ENDED_SHOWN_SECS).ok()?;
     let crew = g
         .crew_list(&CrewFilter {
             project: project.map(String::from),
             all: true,
             ..Default::default()
         })
-        .unwrap_or_default();
+        .ok()?;
     let mut members: Vec<CrewMember> = crew
         .into_iter()
         .filter(|m| {
@@ -135,7 +149,7 @@ pub fn snapshot(
     let cards: Vec<Card> = members
         .into_iter()
         .map(|m| Card {
-            lines: lines(&g, &m.session_id, card_lines),
+            lines: lines(&g, &m, card_lines),
             member: m,
             ctx_tokens: None,
         })
@@ -154,12 +168,12 @@ pub fn snapshot(
             .filter(|s| s.draft)
             .map(Need::Draft),
     );
-    Snapshot {
+    Some(Snapshot {
         waiting: cards.is_empty(),
         feed: g.msg_feed(project, 200).unwrap_or_default(),
         cards,
         needs,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -203,16 +217,16 @@ mod tests {
     #[test]
     fn missing_db_is_an_empty_snapshot() {
         let d = tempfile::tempdir().unwrap();
-        let s = snapshot(Some(&d.path().join("nope.db")), d.path(), None, 8);
+        let s = snapshot(Some(&d.path().join("nope.db")), d.path(), None, 8).unwrap();
         assert!(s.waiting && s.cards.is_empty() && s.needs.is_empty());
         assert!(!d.path().join("nope.db").exists(), "never creates the DB");
-        assert!(snapshot(None, d.path(), None, 8).waiting);
+        assert!(snapshot(None, d.path(), None, 8).unwrap().waiting);
     }
 
     #[test]
     fn cards_merge_hook_and_stream_lines_in_order() {
         let (d, db) = seeded();
-        let s = snapshot(Some(&db), d.path(), None, 8);
+        let s = snapshot(Some(&db), d.path(), None, 8).unwrap();
         let a = s
             .cards
             .iter()
@@ -235,6 +249,50 @@ mod tests {
             [&Who::You, &Who::Tool, &Who::Agent] // the result repeating the reply is dropped
         );
         assert!(!s.waiting);
+    }
+
+    #[test]
+    fn spawned_agents_show_their_stream_once() {
+        let (d, db) = seeded();
+        {
+            // hooks fire for spawned agents too
+            let mut s = Store::open_path(&db).unwrap();
+            s.crew_mark_spawned("bbbbbb11", None, None).unwrap();
+            s.record_session_event(&up("bbbbbb11", SessionKind::Prompt, Some("add health")))
+                .unwrap();
+            s.record_session_event(&up(
+                "bbbbbb11",
+                SessionKind::Tool,
+                Some("Edit src/health.rs"),
+            ))
+            .unwrap();
+        }
+        let s = snapshot(Some(&db), d.path(), None, 8).unwrap();
+        let b = s
+            .cards
+            .iter()
+            .find(|c| c.member.handle == "bbbbbb")
+            .unwrap();
+        assert_eq!(b.lines.len(), 3, "{:?}", b.lines);
+    }
+
+    #[test]
+    fn reads_while_someone_holds_the_write_lock_and_bad_db_keeps_the_last() {
+        let (d, db) = seeded();
+        let locker = rusqlite::Connection::open(&db).unwrap();
+        locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let t = std::time::Instant::now();
+        let s = snapshot(Some(&db), d.path(), None, 8).expect("a read never waits for writers");
+        assert!(
+            t.elapsed() < std::time::Duration::from_millis(500),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(s.cards.len(), 2);
+        locker.execute_batch("ROLLBACK").unwrap();
+        let bad = d.path().join("bad.db");
+        std::fs::write(&bad, "not a database at all, just text").unwrap();
+        assert_eq!(snapshot(Some(&bad), d.path(), None, 8), None);
     }
 
     #[test]
@@ -273,7 +331,7 @@ mod tests {
             &["bash".into()],
         )
         .unwrap();
-        let snap = snapshot(Some(&db), &skills, None, 8);
+        let snap = snapshot(Some(&db), &skills, None, 8).unwrap();
         assert_eq!(
             snap.cards
                 .iter()
@@ -286,6 +344,7 @@ mod tests {
         // a project filter
         assert!(
             snapshot(Some(&db), &skills, Some("/r/q"), 8)
+                .unwrap()
                 .cards
                 .is_empty()
         );

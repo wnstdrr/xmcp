@@ -250,3 +250,25 @@ fn headless_prints_new_activity_and_takes_commands() {
     assert!(out.contains("sent to @abcdef"), "{out}");
     assert!(out.contains("user → @abcdef: rebase please"), "{out}");
 }
+
+#[test]
+fn headless_starts_by_listing_what_needs_you() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = dir.path().join("global.db");
+    {
+        let mut s = Store::open_path(&g).unwrap();
+        s.crew_ensure("abcdef12", "/r/p", None).unwrap();
+        s.approval_request("abcdef12", "Write", &serde_json::json!({"file_path": "a"}))
+            .unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_xmcp"))
+        .args(["tui", "-H"])
+        .env("XMCP_GLOBAL_DB", &g)
+        .env("XMCP_CONFIG", dir.path().join("none.toml"))
+        .env_remove("XMCP_GLOBAL")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let s = String::from_utf8(out.stdout).unwrap();
+    assert!(s.contains("needs you: #1 @abcdef Write"), "{s}");
+}

@@ -34,27 +34,34 @@ pub fn run(project: Option<PathBuf>, headless: bool) -> anyhow::Result<()> {
     }
     let mut ctx = context::projects_dir().map(context::ContextWatch::new);
     let (_guard, mut term) = term::Guard::enter()?;
+    let env = std::env::var_os(crate::root::ENV_VAR).map(PathBuf::from);
+    let home = std::env::current_dir()
+        .ok()
+        .map(|cwd| crate::root::project_key(env.as_deref(), &cwd));
     let mut app = app::App {
         ui: state::Ui::default(),
         snap: data::Snapshot::default(),
         project,
+        home,
     };
     let mut refreshed: Option<Instant> = None;
     loop {
         if refreshed.is_none_or(|t| t.elapsed() >= REFRESH) {
-            let mut next = data::snapshot(
+            // A DB that can't be read right now: keep showing the last snapshot.
+            if let Some(mut next) = data::snapshot(
                 db.as_deref(),
                 &skills_dir,
                 app.project.as_deref(),
                 app.ui.card_lines,
-            );
-            if let Some(ctx) = ctx.as_mut() {
-                for c in &mut next.cards {
-                    c.ctx_tokens = ctx.refresh(&c.member.session_id);
+            ) {
+                if let Some(ctx) = ctx.as_mut() {
+                    for c in &mut next.cards {
+                        c.ctx_tokens = ctx.refresh(&c.member.session_id);
+                    }
                 }
+                app.ui.keep_selection(&app.snap, &next);
+                app.snap = next;
             }
-            app.ui.keep_selection(&app.snap, &next);
-            app.snap = next;
             refreshed = Some(Instant::now());
         }
         term.draw(|f| view::draw(f, &app.snap, &app.ui))?;

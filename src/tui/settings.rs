@@ -249,6 +249,8 @@ pub struct SettingsUi {
     pub cfg: Config,
     pub path: PathBuf,
     pub notice: Option<String>,
+    /// The file didn't parse: saving would replace it with defaults.
+    pub broken: Option<String>,
 }
 
 const DAEMON_NOTE: &str = "the daemon uses new values after it restarts (it exits when idle)";
@@ -261,11 +263,24 @@ impl SettingsUi {
             editing: None,
             cfg,
             path: path.to_path_buf(),
-            notice: problem,
+            notice: problem.as_ref().map(|p| {
+                format!(
+                    "config doesn't parse — fix it first; nothing is saved: {}",
+                    p.replace('\n', " ")
+                )
+            }),
+            broken: problem,
         }
     }
 
     fn save_with(&mut self, value: &str) -> bool {
+        if let Some(p) = &self.broken {
+            self.notice = Some(format!(
+                "config doesn't parse — fix it first; nothing is saved: {}",
+                p.replace('\n', " ")
+            ));
+            return false;
+        }
         let fields = fields();
         let f = &fields[self.selected];
         let mut next = self.cfg.clone();
@@ -425,6 +440,24 @@ mod tests {
         );
         (f("inject_max_chars").set)(&mut c, "0").unwrap(); // 0 = off
         assert_eq!(c.messages.inject_max_chars, 0);
+    }
+
+    #[test]
+    fn a_broken_config_is_never_overwritten() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("config.toml");
+        let broken = "# mine\n[agents]\nmax_running = \"two\"\nclaude_bin = \"/opt/claude\"\n";
+        std::fs::write(&path, broken).unwrap();
+        let mut app = app_with(Snapshot::default());
+        app.ui.settings = Some(SettingsUi::open(&path));
+        for _ in 0..9 {
+            on_key(&mut app, key('j')); // to messages.broadcast_wakes (a bool)
+        }
+        on_key(&mut app, key(' '));
+        on_key(&mut app, enter());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        let out = render(&app.snap, &app.ui, 100, 30);
+        assert!(out.contains("fix it first"), "{out}");
     }
 
     #[test]

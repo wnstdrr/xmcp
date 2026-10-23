@@ -34,6 +34,8 @@ pub struct App {
     pub snap: Snapshot,
     /// `-p`: only this project (also where new agents go when none is selected).
     pub project: Option<String>,
+    /// The project of the directory `xmcp tui` runs in: the last fallback.
+    pub home: Option<String>,
 }
 
 impl App {
@@ -44,6 +46,7 @@ impl App {
             .get(self.ui.selected)
             .map(|c| c.member.project.clone())
             .or_else(|| self.project.clone())
+            .or_else(|| self.home.clone())
     }
 }
 
@@ -114,6 +117,10 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Effect> {
                 None => {}
             }
         }
+        (Focus::Needs, KeyCode::Char('a' | 'd')) if app.ui.need_gone => {
+            app.ui.status_line =
+                Some("that request was answered elsewhere; pick one with j/k".into());
+        }
         (Focus::Needs, KeyCode::Char(c @ ('a' | 'd'))) => {
             let allow = c == 'a';
             match app.snap.needs.get(app.ui.need) {
@@ -128,10 +135,12 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Effect> {
         (Focus::Stack, KeyCode::Char('j') | KeyCode::Down) => app.ui.select_next(n),
         (Focus::Stack, KeyCode::Char('k') | KeyCode::Up) => app.ui.select_prev(n),
         (Focus::Needs, KeyCode::Char('j') | KeyCode::Down) => {
+            app.ui.need_gone = false;
             let m = app.snap.needs.len();
             app.ui.need = if m == 0 { 0 } else { (app.ui.need + 1) % m };
         }
         (Focus::Needs, KeyCode::Char('k') | KeyCode::Up) => {
+            app.ui.need_gone = false;
             let m = app.snap.needs.len();
             app.ui.need = if m == 0 { 0 } else { (app.ui.need + m - 1) % m };
         }
@@ -305,6 +314,7 @@ pub(crate) mod tests {
             ui: Ui::default(),
             snap,
             project: None,
+            home: None,
         }
     }
     pub fn typed(app: &mut App, s: &str) {
@@ -382,12 +392,9 @@ pub(crate) mod tests {
     #[test]
     fn failed_actions_show_in_the_footer() {
         let (d, db) = seeded_mix();
-        let mut app = app_with(crate::tui::data::snapshot(
-            Some(&db),
-            &d.path().join("skills"),
-            None,
-            8,
-        ));
+        let mut app = app_with(
+            crate::tui::data::snapshot(Some(&db), &d.path().join("skills"), None, 8).unwrap(),
+        );
         let r = apply_with_socket(
             &Effect::Kill("work11".into()),
             &db,
@@ -406,7 +413,7 @@ pub(crate) mod tests {
     fn approvals_and_drafts_from_the_needs_list() {
         let (d, db) = seeded_mix();
         let skills = d.path().join("skills");
-        let mut app = app_with(crate::tui::data::snapshot(Some(&db), &skills, None, 8));
+        let mut app = app_with(crate::tui::data::snapshot(Some(&db), &skills, None, 8).unwrap());
         on_key(&mut app, tab()); // focus needs: approval #1 first
         assert_eq!(
             on_key(&mut app, key('a')),
@@ -459,6 +466,23 @@ pub(crate) mod tests {
         let out = render(&app.snap, &app.ui, 100, 20);
         assert!(out.contains("@bbbbbb") && !out.contains("@cccccc"), "{out}");
         assert_eq!(on_key(&mut app, key('s')), Some(Effect::Settings));
+    }
+
+    #[test]
+    fn new_agent_without_any_agent_goes_to_the_current_project() {
+        let mut app = app_with(Snapshot {
+            waiting: true,
+            ..Default::default()
+        });
+        app.home = Some("/r/home".into());
+        typed(&mut app, "nsay hi");
+        assert_eq!(
+            on_key(&mut app, enter()),
+            Some(Effect::Spawn {
+                project: "/r/home".into(),
+                task: "say hi".into()
+            })
+        );
     }
 
     #[test]

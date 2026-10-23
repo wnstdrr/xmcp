@@ -76,13 +76,6 @@ struct Cursor {
     needs: HashSet<String>,
 }
 
-fn need_key(n: &Need) -> String {
-    match n {
-        Need::Approval(a) => format!("approval {}", a.id),
-        Need::Draft(s) => format!("draft {}", s.name),
-    }
-}
-
 fn current_needs(g: &Store, skills_dir: &Path) -> Vec<Need> {
     let mut needs: Vec<Need> = g
         .approvals_pending()
@@ -156,7 +149,7 @@ fn print_new(
         }
     }
     for n in current_needs(g, skills_dir) {
-        if c.needs.insert(need_key(&n)) {
+        if c.needs.insert(n.key()) {
             let when = g.ts_ago(0).unwrap_or_default();
             let what = match &n {
                 Need::Approval(_) => format!("needs you: {}", need_line(&n)),
@@ -185,8 +178,25 @@ pub fn run(
         session_event: g.max_session_event_id()?,
         agent_event: g.max_agent_event_id()?,
         message: g.msg_feed(None, 1)?.last().map_or(0, |m| m.id),
-        needs: current_needs(&g, skills_dir).iter().map(need_key).collect(),
+        needs: current_needs(&g, skills_dir)
+            .iter()
+            .map(Need::key)
+            .collect(),
     };
+    // What already waits for you, so it can be answered.
+    let mut out = std::io::stdout();
+    let now = g.ts_ago(0).unwrap_or_default();
+    for n in current_needs(&g, skills_dir) {
+        let line = match &n {
+            Need::Approval(_) => format!("needs you: {}", need_line(&n)),
+            Need::Draft(s) => format!(
+                "draft {} by {}",
+                s.name,
+                s.author.as_deref().unwrap_or("the user")
+            ),
+        };
+        let _ = writeln!(out, "{} {line}", hhmmss(&now));
+    }
     let (tx, rx) = mpsc::channel::<Option<String>>();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
@@ -197,7 +207,6 @@ pub fn run(
         }
         let _ = tx.send(None);
     });
-    let mut out = std::io::stdout();
     loop {
         print_new(&g, skills_dir, project, &mut c, &mut out);
         match rx.recv_timeout(Duration::from_millis(500)) {

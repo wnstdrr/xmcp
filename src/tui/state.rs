@@ -32,6 +32,8 @@ pub struct Ui {
     pub selected: usize,
     /// Index into the needs-you list.
     pub need: usize,
+    /// The selected request was answered elsewhere: `a`/`d` wait for a new pick.
+    pub need_gone: bool,
     pub focus: Focus,
     pub input: Option<Input>,
     /// Words every shown card and feed line must contain.
@@ -49,6 +51,7 @@ impl Default for Ui {
         Ui {
             selected: 0,
             need: 0,
+            need_gone: false,
             focus: Focus::Stack,
             input: None,
             filter: String::new(),
@@ -72,14 +75,27 @@ impl Ui {
         };
     }
 
-    /// Keep the same agent selected when a new snapshot reorders the stack.
+    /// Keep the same agent and request selected when a new snapshot reorders
+    /// or shrinks the lists (the stack as the filter shows it).
     pub fn keep_selection(&mut self, prev: &Snapshot, next: &Snapshot) {
-        let handle = prev.cards.get(self.selected).map(|c| &c.member.handle);
+        let shown = crate::tui::view::visible(prev, self);
+        let handle = shown.get(self.selected).map(|c| c.member.handle.clone());
+        let next_shown = crate::tui::view::visible(next, self);
         self.selected = handle
-            .and_then(|h| next.cards.iter().position(|c| &c.member.handle == h))
+            .and_then(|h| next_shown.iter().position(|c| c.member.handle == h))
             .unwrap_or(self.selected)
-            .min(next.cards.len().saturating_sub(1));
-        self.need = self.need.min(next.needs.len().saturating_sub(1));
+            .min(next_shown.len().saturating_sub(1));
+        let key = prev.needs.get(self.need).map(crate::tui::data::Need::key);
+        match key
+            .as_ref()
+            .and_then(|k| next.needs.iter().position(|n| &n.key() == k))
+        {
+            Some(i) => self.need = i,
+            None => {
+                self.need_gone |= key.is_some() && !next.needs.is_empty();
+                self.need = self.need.min(next.needs.len().saturating_sub(1));
+            }
+        }
     }
 }
 
@@ -152,6 +168,59 @@ pub(crate) mod tests {
             ],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn selection_follows_the_handle_under_a_filter() {
+        let a = three_cards();
+        let mut ui = Ui {
+            filter: "add".into(), // @bbbbbb "add locks", @cccccc "add /health"
+            ..Default::default()
+        };
+        ui.select_next(2); // @cccccc
+        let mut b = three_cards();
+        b.cards.swap(1, 2); // now @cccccc comes first among the filtered
+        ui.keep_selection(&a, &b);
+        let shown = crate::tui::view::visible(&b, &ui);
+        assert_eq!(shown[ui.selected].member.handle, "cccccc");
+    }
+
+    #[test]
+    fn need_selection_follows_the_item_not_the_position() {
+        use crate::store::Approval;
+        use crate::tui::data::Need;
+        let ap = |id| {
+            Need::Approval(Approval {
+                id,
+                ts: "t".into(),
+                session_id: "s".into(),
+                handle: None,
+                tool: "Write".into(),
+                input: serde_json::Value::Null,
+                status: "pending".into(),
+                reason: None,
+            })
+        };
+        let a = Snapshot {
+            needs: vec![ap(1), ap(2), ap(3)],
+            ..Default::default()
+        };
+        let mut ui = Ui {
+            need: 1, // #2
+            ..Default::default()
+        };
+        let b = Snapshot {
+            needs: vec![ap(2), ap(3)], // #1 was answered elsewhere
+            ..Default::default()
+        };
+        ui.keep_selection(&a, &b);
+        assert_eq!(ui.need, 0);
+        let c = Snapshot {
+            needs: vec![ap(3)], // #2 went too: nothing is silently picked for you
+            ..Default::default()
+        };
+        ui.keep_selection(&b, &c);
+        assert!(ui.need_gone);
     }
 
     #[test]

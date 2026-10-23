@@ -233,10 +233,14 @@ fn draw_right(f: &mut Frame, area: Rect, snap: &Snapshot, ui: &Ui) {
         .split(area);
     if needs_h > 0 {
         let w = parts[0].width.saturating_sub(2) as usize;
+        let rows = needs_h.saturating_sub(2) as usize;
+        // Keep the selected request in view.
+        let skip = (ui.need + 1).saturating_sub(rows);
         let lines: Vec<Line> = snap
             .needs
             .iter()
             .enumerate()
+            .skip(skip)
             .map(|(i, n)| {
                 let style = if ui.focus == Focus::Needs && i == ui.need {
                     Style::default().add_modifier(Modifier::REVERSED)
@@ -392,6 +396,27 @@ pub(crate) mod tests {
         }
         let out = render(&snap, &ui, 100, 12);
         assert!(out.contains("x00029"), "{out}");
+    }
+
+    #[test]
+    fn selected_need_is_scrolled_into_view() {
+        use crate::tui::app::tests::with_feed_and_needs;
+        let mut snap = with_feed_and_needs();
+        let first = snap.needs[0].clone();
+        for i in 0..20 {
+            let mut n = first.clone();
+            if let Need::Approval(a) = &mut n {
+                a.id = 100 + i;
+            }
+            snap.needs.push(n);
+        }
+        let ui = Ui {
+            focus: crate::tui::state::Focus::Needs,
+            need: snap.needs.len() - 1,
+            ..Default::default()
+        };
+        let out = render(&snap, &ui, 120, 30);
+        assert!(out.contains("#119"), "{out}");
     }
 
     #[test]
