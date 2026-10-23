@@ -215,3 +215,38 @@ fn tui_help_lists_its_flags() {
         "{s}"
     );
 }
+
+#[test]
+fn headless_prints_new_activity_and_takes_commands() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let g = dir.path().join("global.db");
+    Store::open_path(&g)
+        .unwrap()
+        .crew_ensure("abcdef12", "/r/p", None)
+        .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_xmcp"))
+        .args(["tui", "-H"])
+        .env("XMCP_GLOBAL_DB", &g)
+        .env("XMCP_CONFIG", dir.path().join("none.toml"))
+        .env("XMCP_DAEMON_SOCK", dir.path().join("d.sock"))
+        .env_remove("XMCP_GLOBAL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    Store::open_path(&g)
+        .unwrap()
+        .msg_send("/r/p", Some("abcdef12"), None, "deploy is frozen")
+        .unwrap();
+    writeln!(child.stdin.as_mut().unwrap(), "@abcdef rebase please").unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    drop(child.stdin.take());
+    let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    assert!(out.contains("@abcdef → all: deploy is frozen"), "{out}");
+    assert!(out.contains("sent to @abcdef"), "{out}");
+    assert!(out.contains("user → @abcdef: rebase please"), "{out}");
+}

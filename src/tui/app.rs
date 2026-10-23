@@ -48,7 +48,7 @@ impl App {
 }
 
 /// `@handle text` → (Some(handle), text); anything else → (None, text).
-fn parse_chat(line: &str) -> (Option<String>, String) {
+pub(crate) fn parse_chat(line: &str) -> (Option<String>, String) {
     let line = line.trim();
     match line.strip_prefix('@') {
         Some(rest) => {

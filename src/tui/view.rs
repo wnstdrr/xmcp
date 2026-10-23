@@ -184,7 +184,8 @@ fn hhmm(ts: &str) -> &str {
     ts.get(11..16).unwrap_or(ts)
 }
 
-pub fn feed_line(m: &Message) -> String {
+/// A message without its time: `from → to: body`.
+pub fn message_text(m: &Message) -> String {
     let from = match (&m.sender, &m.sender_handle) {
         (None, _) => "user".to_string(),
         (Some(_), Some(h)) => format!("@{h}"),
@@ -195,11 +196,11 @@ pub fn feed_line(m: &Message) -> String {
         (Some(_), Some(h)) => format!("@{h}"),
         (Some(id), None) => format!("@{id}"),
     };
-    format!(
-        "{} {from} → {to}: {}",
-        hhmm(&m.ts),
-        m.body.replace('\n', " ")
-    )
+    format!("{from} → {to}: {}", m.body.replace('\n', " "))
+}
+
+pub fn feed_line(m: &Message) -> String {
+    format!("{} {}", hhmm(&m.ts), message_text(m))
 }
 
 pub fn need_line(n: &Need) -> String {

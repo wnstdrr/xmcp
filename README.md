@@ -106,6 +106,44 @@ args = ["serve", "--project", "/abs/path/to/repo"]
 
 Command: absolute path to `xmcp`. Args: `["serve", "--project", "/abs/path/to/repo"]`.
 
+## Dashboard: `xmcp tui`
+
+A terminal dashboard of every agent (Claude Code session) on this machine:
+
+```
+┌ @4f2b9c working fix auth  ctx 471k ───────┐┌ needs you ─────────────────────────┐
+│> fix the refresh token bug                ││#3 @a71e03 Write {"file_path":"…"}   │
+│- Edit src/auth.rs                         ││draft greet — say hi (by @c90d12)    │
+│< Fixed; tests pass.                       │└────────────────────────────────────┘
+└───────────────────────────────────────────┘┌ feed ──────────────────────────────┐
+▸ @a71e03 blocked        add locks  — lock …││10:42 @4f2b9c → all: deploy is frozen│
+▸ @c90d12 idle           add /health        ││10:43 user → @a71e03: rebase please  │
+j/k select · Tab needs you · i chat · n new agent · x stop · a/d decide · s settings · / filter · q quit
+```
+
+- **Agents** are a stack of cards: the selected one shows its last 8 lines (`>`
+  you, `-` a tool call, `<` the agent); the rest are one line each, colored by
+  status. Agents that ended more than 5 minutes ago drop out.
+- **Needs you** lists permission prompts of agents xmcp started and skill drafts;
+  `Tab` there, then `a`/`d` to allow/deny (with an optional reason) or
+  approve/reject.
+- **Chat** (`i`): `@handle text` messages one agent (an idle agent xmcp started
+  wakes up); anything else goes to every agent in the selected agent's project.
+- `n` starts an agent on a task in the selected agent's project (or `-p`), `x`
+  stops one xmcp started, `/` filters by words, `s` opens the settings form for
+  `~/.xmcp/config.toml` (saved as you change it; comments in the file aren't
+  kept), `q` quits.
+- `xmcp tui -p DIR` shows one project only.
+
+`xmcp tui -H` prints the same activity as plain lines instead
+(`10:42:07 @4f2b9c - Edit src/auth.rs`, `10:42:09 @4f2b9c → all: …`,
+`needs you: #3 …`) and reads commands on stdin: chat lines as above,
+`/approve ID`, `/deny ID [reason]`, `/spawn TASK`, `/stop HANDLE`. It exits when
+stdin ends.
+
+The dashboard reads `~/.xmcp/global.db`, so install the hooks first
+(`xmcp hooks install`).
+
 ## Hooks
 
 `xmcp hooks install` merges one entry per event into `~/.claude/settings.json`

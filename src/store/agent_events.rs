@@ -32,6 +32,15 @@ impl Store {
         Ok(out)
     }
 
+    /// The newest line's id (0 when there is none).
+    pub fn max_agent_event_id(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM agent_events", [], |r| {
+                r.get(0)
+            })?)
+    }
+
     /// Lines after id `after`, oldest first.
     pub fn agent_events_since(&self, after: i64, limit: u32) -> Result<Vec<AgentEventRow>> {
         let mut stmt = self.conn.prepare(

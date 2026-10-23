@@ -4,6 +4,7 @@
 pub mod app;
 pub mod context;
 pub mod data;
+pub mod headless;
 pub mod settings;
 pub mod state;
 pub mod term;
@@ -24,7 +25,12 @@ pub fn run(project: Option<PathBuf>, headless: bool) -> anyhow::Result<()> {
     let skills_dir = crate::skills::skills_dir(&cfg);
     let project = project.map(|p| crate::root::canonical(&p).to_string_lossy().into_owned());
     if headless {
-        anyhow::bail!("headless mode isn't available yet");
+        let Some(db) = db.as_deref() else {
+            anyhow::bail!("global activity is off (XMCP_GLOBAL=0 or no HOME)")
+        };
+        let env = std::env::var_os(crate::root::ENV_VAR).map(PathBuf::from);
+        let home = crate::root::project_key(env.as_deref(), &std::env::current_dir()?);
+        return headless::run(db, &skills_dir, project.as_deref(), &home);
     }
     let mut ctx = context::projects_dir().map(context::ContextWatch::new);
     let (_guard, mut term) = term::Guard::enter()?;
