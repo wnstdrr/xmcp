@@ -5,7 +5,7 @@ Status: draft design, pre-plan
 
 ## Intent
 
-**Goal.** Make xmcp the hub where Claude Code agents are started, find and write skills, talk to each other, coordinate edits, and keep private memory and handoff notes. The Bevy viewer becomes a dashboard you drive the agents from. The Game of Life moves to an optional view.
+**Goal.** Make xmcp the hub where Claude Code agents are started, find and write skills, talk to each other, coordinate edits, and keep private memory and handoff notes. A terminal dashboard (`xmcp tui`, Ratatui) is where you watch and drive the agents. The Bevy Game-of-Life viewer is removed (and erased from history).
 
 **Why.** Today xmcp shares memory across sessions you start by hand, and it shows what they are doing. It can't start agents. Agents can't talk to each other, and they can't share reusable procedures. They also step on each other's edits.
 
@@ -29,8 +29,8 @@ Status: draft design, pre-plan
 - Search stays keyword-based (FTS5).
 - Agents and skills live in `~/.xmcp/global.db`.
 - Clients: Claude Code only.
-- The dashboard runs inside the Bevy window, and a menu picks the view (dashboard or Life).
-  - The viewer also has a terminal mode that prints all communication and details.
+- The dashboard is a terminal UI (`xmcp tui`, Ratatui): agents as a stack of cards, the selected one expanded into a live preview.
+  - It also has a headless mode (`xmcp tui -H`) that prints all communication and details.
 - Agents run inside the dashboard through Claude Code's stream-json mode, with no terminal emulator.
   - xmcp has its own Rust library for that stream.
 - From the dashboard you can chat, and `@<id> …` sends a direct message.
@@ -55,15 +55,15 @@ Status: draft design, pre-plan
 - A broadcast from one agent shows up in the context of every other agent in the same project by its next turn.
 - Two agents in a project can't edit the same file at once. The second one is denied, with the holder's id, and shows as `blocked`.
 - `skill_list` / `skill_get` find approved skills from any project.
-  - A drafted skill appears in `xmcp skills -l` and in the viewer, and becomes usable after approval.
+  - A drafted skill appears in `xmcp skills -l` and in the dashboard, and becomes usable after approval.
 - Private memory is hidden from other agents while its owner runs, and readable after the owner ends.
-- `xmcp-view -H` prints the same feed to a terminal.
+- `xmcp tui -H` prints the same feed to a terminal.
 
 ## Architecture
 
 ```
-            ┌──────────── xmcp-view (Bevy: dashboard | Life) ─────────┐
-            │            xmcp-view -H (terminal feed)                 │
+            ┌──────────── xmcp tui (Ratatui: agent card stack) ───────┐
+            │            xmcp tui -H (terminal feed)                  │
             └───────────────┬─────────────────────────────────────────┘
                             │ unix socket (JSON lines)        reads global.db
                             ▼
@@ -81,19 +81,17 @@ Status: draft design, pre-plan
   - spawns and owns the agents xmcp starts (in their own process group)
   - parses their stream-json output
   - writes their conversations to the global DB
-  - forwards chat and approvals from viewers
+  - starts and stops agents for the dashboard
   - serializes agents' git commits in each project
-  - exits when no agents are running and no viewer has been connected for `daemon.idle_exit_secs`
+  - exits when no agents are running and no request has come in for `daemon.idle_exit_secs`
   - Socket: `~/.xmcp/daemon.sock`.
 - **`xmcp hook`** (exists). Its job grows:
   - status updates
   - delivering unread messages into context
   - auto-acquiring and checking file locks
-- **`xmcp-view`** (exists):
-  - The new dashboard is the default view, and a menu switches to Life.
-  - `-H/--headless` skips Bevy and prints the feed to stdout.
-  - It talks to the daemon for chat, spawns and approvals.
-  - It reads everything else from the global DB, as it does today.
+- **`xmcp tui`** (new, replaces the Bevy viewer):
+  - It reads the global DB every 500 ms and talks to the daemon to start and stop agents.
+  - `-H/--headless` prints the feed to stdout instead of drawing.
 
 ### Stream library: `xmcp::claude`
 
@@ -305,21 +303,19 @@ handoffs (memory_id PRIMARY KEY REFERENCES memories(id), recipient TEXT NULL)
     4. otherwise no prefix
 - **Never push.** The preamble forbids it, and the `PreToolUse` hook denies any Bash command that runs `git push` from an agent session started by xmcp.
 
-## Dashboard (xmcp-view)
+## Dashboard (`xmcp tui`)
 
-- **Top menu bar:** View (Dashboard | Life), Agents (New agent…), Skills, Settings. The choice is remembered in `view.toml`.
-- **Dashboard layout:**
-  - **left:** agent list grouped by project, with handle, colored status, task, and parent tree indentation
-  - **center:** the selected agent's conversation (assistant text, tool calls collapsed to one line, results truncated) with an input box; for hand-started sessions it shows the hook log, read-only except for `@` messages
-  - **right:** project feed (broadcasts, direct messages, handoffs, lock events, skill drafts and approvals, spawns) with the chat box
-  - **approval toasts:** allow / deny / always allow (passed through to Claude Code's response)
-- **Life view:** today's view, plus message gliders between colonies and a puff on skill use.
-- **`-H/--headless`:** one line per feed item to stdout, each with timestamp, handle and kind. It reads stdin lines as chat (same `@` rules) and `/approve <id>` / `/deny <id>`.
-- **CLI flags:** all get short and long forms (`-p/--project`, `-H/--headless`, …), and the hidden check flags keep long-only names.
+- **Agents are a stack of cards.** The selected card is a box titled `@handle status task` with its last 8 conversation lines (`>` you, `-` tool, `<` the agent); the others are one line each (`▸ @handle status task — reason`, `ctx` tokens when known). Status colors: working green, idle/waiting blue, blocked/needs_approval yellow, failed red, done/ended dim. Agents ended more than 5 minutes ago drop out.
+- **Right pane:** "needs you" (pending approvals and skill drafts), the project feed (broadcasts and direct messages), and the chat line.
+- **Chat:** `@handle text` sends a direct message (it wakes an idle spawned agent); plain text broadcasts to the selected agent's project.
+- **Keys:** `j`/`k` select, `Tab` switches to "needs you", `i` chat, `n` new agent, `x` stop an agent, `a`/`d` allow/deny an approval or approve/reject a draft, `s` settings, `/` filter, `q` quit.
+- **Settings:** a full-screen form for every `~/.xmcp/config.toml` key, validated and saved on each change.
+- **`-H/--headless`:** one line per new item to stdout. It reads stdin lines as chat (same `@` rules) and `/approve ID`, `/deny ID [reason]`, `/spawn TASK`, `/stop HANDLE`.
+- **CLI flags:** all have short and long forms (`-p/--project`, `-H/--headless`, …).
 
 ## Config
 
-`~/.xmcp/config.toml` (`$XMCP_CONFIG` overrides). The settings window gets an **Agents** tab that edits it live. View-only settings stay in `view.toml`.
+`~/.xmcp/config.toml` (`$XMCP_CONFIG` overrides). The dashboard's settings form edits it.
 
 ```toml
 [agents]

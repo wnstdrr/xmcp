@@ -14,3 +14,5 @@ pub mod root;
 pub mod skills;
 pub mod store;
 pub mod text;
+#[cfg(feature = "mcp")]
+pub mod tui;

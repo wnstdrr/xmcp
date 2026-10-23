@@ -125,7 +125,7 @@ impl Default for Skills {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Daemon {
-    /// Exit after this long with no agents and no viewer.
+    /// Exit after this long with no agents and no requests.
     pub idle_exit_secs: u64,
 }
 
@@ -171,6 +171,18 @@ pub fn load(path: &Path) -> (Config, Option<String>) {
     }
 }
 
+/// Write `cfg` to `path` (atomically: a temp file, then a rename). Comments in
+/// a hand-written file are not kept.
+pub fn save(path: &Path, cfg: &Config) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let text = toml::to_string_pretty(cfg).map_err(std::io::Error::other)?;
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
+}
+
 /// [`load`] from [`config_path`]; a warning goes to stderr.
 pub fn load_default() -> Config {
     let Some(path) = config_path() else {
@@ -186,6 +198,17 @@ pub fn load_default() -> Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_then_load_round_trips() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("sub/config.toml");
+        let mut c = Config::default();
+        c.agents.max_running = 3;
+        c.skills.interpreters.push("node".into());
+        save(&p, &c).unwrap();
+        assert_eq!(load(&p), (c, None));
+    }
 
     #[test]
     fn defaults_match_spec() {

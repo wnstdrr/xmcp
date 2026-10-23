@@ -122,6 +122,17 @@ impl Store {
         }
     }
 
+    /// Open an existing DB for reading only: no migrations, no write lock, so
+    /// it never waits for writers (WAL readers don't block).
+    pub fn open_readonly(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_millis(200))?;
+        Ok(Store { conn })
+    }
+
     fn try_open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_millis(5000))?;

@@ -198,7 +198,77 @@ fn view_subcommand_is_gone_and_help_mentions_no_viewer() {
     )
     .unwrap();
     assert!(
-        !help.contains("xmcp-view") && !help.to_lowercase().contains("viewer"),
+        !help.contains("xmcp-view") && !help.to_lowercase().contains("game of life"),
         "{help}"
     );
+}
+
+#[test]
+fn tui_help_lists_its_flags() {
+    let out = Command::new(env!("CARGO_BIN_EXE_xmcp"))
+        .args(["tui", "--help"])
+        .output()
+        .unwrap();
+    let s = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        s.contains("-H, --headless") && s.contains("-p, --project"),
+        "{s}"
+    );
+}
+
+#[test]
+fn headless_prints_new_activity_and_takes_commands() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let g = dir.path().join("global.db");
+    Store::open_path(&g)
+        .unwrap()
+        .crew_ensure("abcdef12", "/r/p", None)
+        .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_xmcp"))
+        .args(["tui", "-H"])
+        .env("XMCP_GLOBAL_DB", &g)
+        .env("XMCP_CONFIG", dir.path().join("none.toml"))
+        .env("XMCP_DAEMON_SOCK", dir.path().join("d.sock"))
+        .env_remove("XMCP_GLOBAL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    Store::open_path(&g)
+        .unwrap()
+        .msg_send("/r/p", Some("abcdef12"), None, "deploy is frozen")
+        .unwrap();
+    writeln!(child.stdin.as_mut().unwrap(), "@abcdef rebase please").unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    drop(child.stdin.take());
+    let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    assert!(out.contains("@abcdef → all: deploy is frozen"), "{out}");
+    assert!(out.contains("sent to @abcdef"), "{out}");
+    assert!(out.contains("user → @abcdef: rebase please"), "{out}");
+}
+
+#[test]
+fn headless_starts_by_listing_what_needs_you() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = dir.path().join("global.db");
+    {
+        let mut s = Store::open_path(&g).unwrap();
+        s.crew_ensure("abcdef12", "/r/p", None).unwrap();
+        s.approval_request("abcdef12", "Write", &serde_json::json!({"file_path": "a"}))
+            .unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_xmcp"))
+        .args(["tui", "-H"])
+        .env("XMCP_GLOBAL_DB", &g)
+        .env("XMCP_CONFIG", dir.path().join("none.toml"))
+        .env_remove("XMCP_GLOBAL")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let s = String::from_utf8(out.stdout).unwrap();
+    assert!(s.contains("needs you: #1 @abcdef Write"), "{s}");
 }
