@@ -1,21 +1,20 @@
 # xmcp
 
-Shared project memory for coding agents, served over MCP, plus a graphical view
-(`xmcp-view`) that shows Claude Code sessions working as a Conway's Game of Life.
+Shared memory, messaging, file locks, skills and agent orchestration for Claude
+Code sessions, served over MCP.
 
 Every agent session launches its own `xmcp serve` over stdio. All sessions in the
 same project share one SQLite file (`<project>/.xmcp/xmcp.db`), so a decision
 one agent records is searchable by the others. Claude Code hooks (`xmcp hook`)
-report what each session is doing to `~/.xmcp/global.db`, which `xmcp-view`
-animates.
+report what each session is doing to `~/.xmcp/global.db`, where agents find
+each other, exchange messages and coordinate file locks.
 
-## Quick start: watch every Claude session
+## Quick start
 
 ```sh
-# 1. Install both binaries (once). The viewer's first build takes a few minutes.
+# 1. Install (once).
 cd /path/to/xmcp
-cargo install --path .        # xmcp: MCP server, hooks
-cargo install --path view     # xmcp-view: graphical (Bevy) viewer
+cargo install --path .        # xmcp: MCP server, hooks, daemon
 
 # 2. Put ~/.cargo/bin on your PATH (Homebrew's Rust doesn't).
 echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
@@ -23,11 +22,11 @@ echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
 # 3. Register the hooks so every Claude Code session reports what it's doing (once).
 xmcp hooks install
 
-# 4. Optional: give every session the shared-memory MCP tools (needed for memory gliders).
+# 4. Give every session the xmcp tools (memory, messages, locks, skills, agents).
 claude mcp add --scope user xmcp -- ~/.cargo/bin/xmcp serve
 
-# 5. Open the viewer, then use Claude in any repo.
-xmcp-view
+# 5. Use Claude in any repo; see who is working on what.
+xmcp agents -l
 ```
 
 Sessions that are already running show up on their next prompt; new sessions
@@ -40,7 +39,7 @@ sqlite3 -column ~/.xmcp/global.db \
 
 If no rows appear, check that `~/.claude/settings.json` has `xmcp' hook || true`
 entries and start a new Claude session. `xmcp hooks uninstall` removes only
-xmcp's entries. See [Graphical view](#graphical-view-xmcp-view) for details.
+xmcp's entries. See [Hooks](#hooks) for details.
 
 ## Install
 
@@ -48,9 +47,8 @@ xmcp's entries. See [Graphical view](#graphical-view-xmcp-view) for details.
 cargo install --path .
 ```
 
-This installs `xmcp` to `~/.cargo/bin`. For the graphical viewer, also run
-`cargo install --path view`, which installs `xmcp-view`. Make sure that directory is on your `PATH`;
-Homebrew's Rust doesn't add it. If you can't, use the absolute path
+This installs `xmcp` to `~/.cargo/bin`. Make sure that directory is on your
+`PATH`; Homebrew's Rust doesn't add it. If you can't, use the absolute path
 (`~/.cargo/bin/xmcp`, expanded) as the MCP `command`.
 
 ## Configure your agents
@@ -107,20 +105,7 @@ args = ["serve", "--project", "/abs/path/to/repo"]
 
 Command: absolute path to `xmcp`. Args: `["serve", "--project", "/abs/path/to/repo"]`.
 
-## Graphical view: `xmcp-view`
-
-A Bevy window showing every Claude Code session on this machine as a colored
-ring node on the Game-of-Life field. Each node is labelled `<project>/claude`
-and has a thought card with the session's **task** (latest prompt) and its
-**current action** (latest tool call, e.g. `Edit src/mcp.rs`, `Bash cargo test`),
-or `waiting for you` when Claude has finished its turn.
-
-```sh
-cargo install --path view   # once: builds the viewer (Bevy; takes a few minutes)
-xmcp hooks install          # once: registers the hooks (see below)
-xmcp-view                   # every session, every project
-xmcp-view -p ~/code/myapp         # only sessions working under that directory
-```
+## Hooks
 
 `xmcp hooks install` merges one entry per event into `~/.claude/settings.json`
 (or `$CLAUDE_SETTINGS`): `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
@@ -130,13 +115,10 @@ saved as `settings.json.bak`, and re-running it updates the path if the binary
 moved. Run it again after moving or reinstalling `xmcp` somewhere else.
 
 - Sessions appear when they start (or on their next prompt/tool call if they
-  started before the hooks were installed). Activity reseeds a session's
-  colony; idle colonies decay. Ended sessions dim, then disappear after a minute.
-- xmcp memory writes/reads still fly as gliders to and from the center.
+  started before the hooks were installed), and are marked ended when they end.
 - When you submit a prompt, `xmcp hook` adds the session's unread agent
   messages to Claude's context (at most `messages.inject_max_chars`, default
-  4000, from `~/.xmcp/config.toml`; the rest wait for `msg_inbox`). That is the
-  only time it prints anything.
+  4000, from `~/.xmcp/config.toml`; the rest wait for `msg_inbox`).
 - Each `Edit`, `MultiEdit`, `Write` or `NotebookEdit` locks its file for that
   agent (per project). An edit to a file another running agent holds is blocked
   with `src/a.rs locked by @abc123; message them or work elsewhere`, and that
@@ -144,69 +126,13 @@ moved. Run it again after moving or reinstalling `xmcp` somewhere else.
   idle for `locks.stale_secs` (default 900). Edits made through Bash (`sed`,
   formatters) are not locked; agents call `lock_acquire` first.
 - Agents started by xmcp can't `git push`; sessions you start can.
-- `xmcp hook` never fails a session. Prompts and Claude's
-  final reply each turn (first line, truncated) are stored in plain text in
-  `~/.xmcp/global.db`; set `XMCP_HOOK_PROMPTS=0` to store `(prompt hidden)` /
-  `(reply hidden)` instead.
+- The hook prints only to deliver messages or to block an edit or push, and it
+  never fails a session. Prompts and Claude's final reply each turn (first line,
+  truncated) are stored in plain text in `~/.xmcp/global.db`; set
+  `XMCP_HOOK_PROMPTS=0` to store `(prompt hidden)` / `(reply hidden)` instead.
 - `xmcp hooks uninstall` removes only xmcp's entries.
-- `XMCP_GLOBAL_DB=/path/global.db` uses a different file (hooks and viewer).
-- `XMCP_GLOBAL=0` turns hook recording off and stops the viewer.
-
-### Keys
-
-| Key | Action |
-|---|---|
-| `space` | pause / resume |
-| `+` / `-` | double / halve speed (1–1024 Hz, default 10; above the frame rate several generations run per frame, at most 64) |
-| `n` | step one generation while paused (hold to keep stepping) |
-| `a` | colour cells by age (newborn lighter, long-lived darker) |
-| `g` | show / hide the population graph |
-| `,` | open / close the settings window |
-| `#` | show / hide cell grid lines (when zoomed in) |
-| `q` / `Esc` | quit |
-| `l` | show / hide the conversation log |
-| `PgUp` / `PgDn` / `End` | scroll the log back / forward / to live |
-| `/` or `ctrl-r` | search the log history |
-| drag (left mouse) | pan |
-| scroll | zoom toward the cursor |
-
-The world is fixed at twice the startup window and starts zoomed to fit;
-resizing the window only changes how much you see.
-
-The bottom-left log shows each session's conversation as it happens, colored
-like its colony: `>` your prompt, `-` a tool call, `<` Claude's reply. It starts
-empty and fills with new activity. Over the log, the wheel scrolls it instead of
-zooming; while scrolled back, new lines don't move the view.
-
-Search (`/` or `ctrl-r`) covers the last 10,000 recorded events, not just this
-window's log. Type to filter, dmenu-style: every space-separated word must
-appear, any order, ignoring case. The newest match is selected; `ctrl-r` / `↑`
-/ wheel up go older, `↓` / wheel down newer. `Enter` closes and centers on that
-session if it's still live; `Esc` returns to the live log. While searching,
-keys type into the query rather than acting as shortcuts.
-
-### Settings
-
-`,` opens the settings window. Its tabs cover the Life rule (`B3/S23` notation,
-with presets such as HighLife and Day & Night), edges (absorbing, wrap-around or
-hard), the tie rule, seeding and growth, zoom, speed, polling, log, graph and
-card sizes, age shading, grid lines and every colour. Changes apply live and are
-saved to `~/.xmcp/view.toml` (`$XMCP_VIEW_CONFIG` overrides) half a second after
-the last edit; **Reset to defaults** restores the original behaviour. World
-scale and cell size resize the board, so they take effect with **Rebuild
-world**. While the window has focus, the viewer's keys and pan/zoom are off.
-
-### Legend
-
-- **Colony**: each session's colored cells, on a diagonal around the center. Activity reseeds it.
-- **Context**: `ctx 471k` on a card is the context-window tokens of the session's latest request, read from its Claude Code transcript (`$CLAUDE_CONFIG_DIR/projects`, default `~/.claude/projects`); only the usage numbers are read. Refreshed every 2 s; absent if no transcript is found.
-- **Growth**: while a session works on a prompt (until Claude stops), its colony is topped up toward a target that rises 4 cells per second plus 12 per tool call (capped at 800), so busy sessions grow and idle ones settle or shrink.
-- **Card stats**: `gen` is generations since the session's colony appeared (frozen when it ends); `pop` is its live cells. A suffix appears once the colony settles: `still` (unchanging), `pN` (oscillates with period N in place), `ship pN` (repeats every N generations while moving). A colony's in-flight gliders count as part of it, so it reads as settled only once they land.
-- **Ties**: a newborn whose three parents are all different colours takes the colour with the fewest live cells (the underdog).
-- **Nucleus**: the white square in the center. It holds one 2×2 block per memory created while hooks were recording.
-- **Glider (agent color)**: a `memory_write` travelling to the nucleus.
-- **Glider (white)**: a read (`memory_get`, `memory_list`, `memory_search`) travelling back to the session.
-- **Decay**: an idle session's colony is never reseeded, so it dies out. Ended sessions dim, then disappear.
+- `XMCP_GLOBAL_DB=/path/global.db` uses a different file (hooks and daemon).
+- `XMCP_GLOBAL=0` turns hook recording off, and with it agents.
 
 ### `xmcp agents`
 
@@ -382,30 +308,19 @@ message. It does not break the session.
 [criterion](https://docs.rs/criterion) benchmarks for the hot paths:
 
 ```bash
-cargo bench -p xmcp --bench life --bench store   # Life + SQLite store
-cargo bench -p xmcp-view --bench view            # viewer (builds Bevy in release once)
+cargo bench -p xmcp --bench store   # SQLite store
 ```
 
-Results (Apple M5 Pro, 2026-10-15; default 1280x800 world = 426x266 cells).
+Results (Apple M5 Pro, 2026-10-15).
 Compare a change with `-- --save-baseline before`, then `-- --baseline before`;
 numbers vary by ±10-50% when the machine is busy, so repeat surprising ones.
 
 | Benchmark | Time |
 |---|---|
-| `grid_step/426x266` (35% random soup) | 1.51 ms |
-| `grid_step/sim_board` (the viewer's real, mostly empty board) | 106 µs |
-| `grid_step/1024x1024` | 16.1 ms |
-| `sim_step/4_colonies` (incl. population, stability, history) | 132 µs |
-| `sim_top_up` | 39 µs |
 | `memory_write` | 76 µs |
 | `memory_search/1k_memories` | 291 µs |
 | `record_session_event` | 38 µs |
 | `session_history/10k` | 3.36 ms |
-| `paint/plain`, `paint/age_colors` | 35-41 µs |
-| `paint_graph/8x500` | 15 µs |
-| `search/type_query_10k` (7 keystrokes) | 0.70 ms |
-| `context/first_read_4mb` | 2.84 ms |
-| `context/follow_one_line` | 12 µs |
 
 ## Tips
 
