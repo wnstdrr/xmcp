@@ -4,6 +4,7 @@
 pub mod app;
 pub mod context;
 pub mod data;
+pub mod settings;
 pub mod state;
 pub mod term;
 pub mod text;
@@ -62,9 +63,10 @@ pub fn run(project: Option<PathBuf>, headless: bool) -> anyhow::Result<()> {
         }
         match app::on_key(&mut app, k) {
             Some(app::Effect::Quit) => return Ok(()),
-            Some(app::Effect::Settings) => {
-                app.ui.status_line = Some("settings aren't available yet".into());
-            }
+            Some(app::Effect::Settings) => match crate::config::config_path() {
+                Some(path) => app.ui.settings = Some(settings::SettingsUi::open(&path)),
+                None => app.ui.status_line = Some("no HOME and no $XMCP_CONFIG".into()),
+            },
             Some(e) => {
                 let Some(db) = db.as_deref() else {
                     app.ui.status_line = Some("global activity is off (XMCP_GLOBAL=0)".into());

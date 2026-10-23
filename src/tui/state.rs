@@ -40,6 +40,8 @@ pub struct Ui {
     pub status_line: Option<String>,
     /// Conversation lines in the selected card.
     pub card_lines: u32,
+    /// The settings form, while it is open.
+    pub settings: Option<crate::tui::settings::SettingsUi>,
 }
 
 impl Default for Ui {
@@ -52,6 +54,7 @@ impl Default for Ui {
             filter: String::new(),
             status_line: None,
             card_lines: 8,
+            settings: None,
         }
     }
 }

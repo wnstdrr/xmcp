@@ -78,6 +78,12 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Effect> {
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
         return Some(Effect::Quit);
     }
+    if let Some(mut form) = app.ui.settings.take() {
+        if form.on_key(key) {
+            app.ui.settings = Some(form);
+        }
+        return None;
+    }
     if let Some(input) = app.ui.input.take() {
         return on_input(app, input, key);
     }

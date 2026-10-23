@@ -281,6 +281,10 @@ fn footer(ui: &Ui) -> String {
 
 /// The whole dashboard.
 pub fn draw(f: &mut Frame, snap: &Snapshot, ui: &Ui) {
+    if let Some(form) = &ui.settings {
+        crate::tui::settings::draw(f, form);
+        return;
+    }
     let area = f.area();
     let rows = Layout::default()
         .direction(Direction::Vertical)
